@@ -131,7 +131,7 @@ invisible_playwright is a Firefox patched at the C++ level and driven by stock
 Playwright, built to look like a real browser operated by a real person. That is why it
 passes most detection checks that live in the browser: the fingerprint (GPU, canvas,
 audio, fonts, screen, roughly 400 fields, seed-reproducible), the TLS handshake and the
-driver layer all read as a genuine Firefox rather than an automated one. A CreepJS,
+driver layer all read as a genuine Firefox rather than an automated one. A consistency checker,
 BotD, FingerprintJS or sannysoft run reads it as an ordinary browser because at those
 layers it is one.
 
@@ -203,7 +203,7 @@ pacing and quotas you respect.
 
 ---
 
-*Written while maintaining [invisible_playwright](https://github.com/feder-cr/invisible_playwright),
+*Written while maintaining [invisible_playwright](https://github.com/oss-invisible/playwright),
 a Firefox patched at the C++ level driven by stock Playwright. The browser is built to
 look real; the exit IP is still yours to choose, and a chain changes who can trace it,
 not what the site scores.*

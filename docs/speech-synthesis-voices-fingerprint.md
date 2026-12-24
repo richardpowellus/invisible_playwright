@@ -72,7 +72,7 @@ the value is not JavaScript's to rewrite.
 There is a second-order trap here too. Patching `getVoices()` to return a
 hand-built Windows list looks like the fix and is not. A tampering-focused suite
 does not read the list, it reads whether the method was touched. A comparison
-detector like [CreepJS](creepjs-explained.md) takes a clean copy of the built-ins
+detector like [a consistency checker](consistency-checker-explained.md) takes a clean copy of the built-ins
 from a fresh iframe and records an overridden method by name, so a fabricated
 voice list trades a platform mismatch for a lie about the API, which scores worse.
 
@@ -212,7 +212,7 @@ for the compare-against-stock method used above.
 
 ---
 
-*Written while maintaining [invisible_playwright](https://github.com/feder-cr/invisible_playwright),
+*Written while maintaining [invisible_playwright](https://github.com/oss-invisible/playwright),
 a Firefox patched at the C++ level driven by stock Playwright. The voice list is
 one of the surfaces that is right for free when the OS is real, and impossible to
 keep right by hand when it is not.*

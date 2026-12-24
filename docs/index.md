@@ -6,7 +6,7 @@ nav_order: 1
 
 # Browser fingerprinting and bot detection, from the source
 
-Documentation for [invisible_playwright](https://github.com/feder-cr/invisible_playwright),
+Documentation for [invisible_playwright](https://github.com/oss-invisible/playwright),
 plus a set of standalone explainers. Each one is written against the current source of
 the thing it describes, and several of them record something we got wrong first.
 
@@ -17,13 +17,13 @@ the thing it describes, and several of them record something we got wrong first.
 - **[Guides](guides.md)** - how detection actually works, in seven groups: browser
   identity, canvas/WebGL/fonts/audio, network and WebRTC, the automation layer, AI
   agents, the detectors themselves explained from source, and testing.
-- **[Comparisons](comparisons.md)** - against Camoufox, Patchright, nodriver and
+- **[Comparisons](comparisons.md)** - against Patchright, nodriver and
   playwright-stealth, and the case for Firefox over Chromium generally.
 - **[Integrations](integrations/)** - running this inside Scrapy, Crawlee, Robot
   Framework, CodeceptJS, test runners and Playwright MCP, including which frameworks
   it does not fit and why.
-- **[The agent on top](https://github.com/feder-cr/AIHawk/wiki)** - this engine also
-  drives [AIHawk](https://github.com/feder-cr/AIHawk), an AI agent you instruct in
+- **[The agent on top](https://github.com/oss-invisible/playwright_mcp/wiki)** - this engine also
+  drives [invisible_playwright_mcp](https://github.com/oss-invisible/playwright_mcp), an AI agent you instruct in
   plain language; its wiki covers the agent layer the way this one covers the
   browser: comparisons, blocked agents, and task guides.
 
@@ -49,7 +49,7 @@ ask whether two values that must agree, do. A user agent claiming one platform o
 font set from another is caught by a comparison, not by a blocklist.
 
 **Suppressing a signal is a signal.** A browser that refuses to answer is louder than
-one that answers plainly, because refusing is rare. CreepJS literally records a
+one that answers plainly, because refusing is rare. A consistency checker literally records a
 blocked probe as a lie.
 
 **Server tells are not automation tells, and they need different fixes.** A software

@@ -85,7 +85,9 @@ or microphone access:
   address, the mechanism specified in
   [draft-ietf-mmusic-mdns-ice-candidates](https://datatracker.ietf.org/doc/draft-ietf-mmusic-mdns-ice-candidates/).
 
-Both are switched off together when a permission is present.
+Both are switched off together when a permission is present. In this library the address
+that then becomes readable is the declared home-network address drawn from the seed, never
+the machine's own.
 
 The critical detail is that the check counts a **persisted** permission, not only an
 active capture. Granting camera access once on an origin, in a directory you then reuse,
@@ -209,7 +211,7 @@ which is the one profile you should never reuse.
 
 ---
 
-*From the notes of [invisible_playwright](https://github.com/feder-cr/invisible_playwright),
+*From the notes of [invisible_playwright](https://github.com/oss-invisible/playwright),
 a Firefox patched at the C++ level. The permission trap is recorded in our own notes as a
 gap with no patch, which is why this page tells you to audit for it rather than promising
 it is handled.*

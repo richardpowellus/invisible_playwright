@@ -5,10 +5,8 @@ beside these moved to `invisible_core/tests/test_config_defaults.py` on
 2026-07-27: they exercised core code, reached through a four-line shim, in a
 suite belonging to a package on a different release cadence.
 
-What remains is genuinely about this package, and it is stated the way it should
-always have been - against `invisible_core` directly, not against
-`invisible_playwright.config`, which is an alias of it and so compares a thing
-with itself.
+What remains is genuinely about this package, and it is stated against
+`invisible_core` directly.
 """
 from __future__ import annotations
 
@@ -18,7 +16,7 @@ from invisible_playwright import ensure_binary, get_default_stealth_prefs
 
 pytestmark = pytest.mark.unit
 
-def test_public_import_matches_direct_import():
+def test_public_import_matches_direct_import(lab_exit):
     """The wrapper's re-export IS the core's function, not a copy of it."""
     from invisible_core.config import get_default_stealth_prefs as _core
 

@@ -211,7 +211,7 @@ That single package covers both the automatic virtual display and manual `xvfb-r
   Firefox in headed mode, and refuses with an install hint when the package is absent.
 - The project's fingerprint, TLS and driver patches, which are what clear the detectors
   independently of the display mode, verified against the public detection suites
-  (CreepJS, BotD, FingerprintJS, sannysoft, BrowserLeaks).
+  (a consistency checker, BotD, an open-source fingerprinting library, a basic bot-test page, a raw-value inspector).
 - Playwright's own [`Browser` class API](https://playwright.dev/python/docs/api/class-browser),
   which every method on the `browser` object above implements unchanged.
 
@@ -221,6 +221,6 @@ That single package covers both the automatic virtual display and manual `xvfb-r
 
 ---
 
-*Written while maintaining [invisible_playwright](https://github.com/feder-cr/invisible_playwright),
+*Written while maintaining [invisible_playwright](https://github.com/oss-invisible/playwright),
 a Firefox patched at the C++ level driven by stock Playwright. Xvfb is plumbing; the
 stealth is in the engine, and the session is still won by a clean IP and human pacing.*

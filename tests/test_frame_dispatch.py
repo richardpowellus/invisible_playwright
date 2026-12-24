@@ -1,4 +1,6 @@
 """Frame identity must travel with every selector and handle."""
+import threading
+from collections import OrderedDict
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -31,6 +33,11 @@ def page():
     page.injected = Mock()
     page.actions = Mock()
     page._frames = {}
+    page._told_attached = set()
+    page._frames_lock = __import__("threading").RLock()
+    page._announce_lock = threading.RLock()
+    page._announced = True
+    page._said_before_announcement = []
     page._navigation_requests = {}
     page._announced_closed = False
     Dispatcher.__init__(page, server, context)
@@ -163,6 +170,10 @@ def test_adopt_is_one_wire_call_for_both_crossings(element, into, expected):
     injected.session = "session"
     injected.contexts = {("widget", UTILITY_WORLD): "widget-utility",
                          ("payment", UTILITY_WORLD): "payment-utility"}
+    # What __init__ gives it: the world waits sleep on it (invisible-core 58).
+    injected._contexts_changed = threading.Condition()
+    # And the frames the engine said are detached, which the wait for a world reads (invisible-core 62).
+    injected._gone = OrderedDict()
     assert injected.adopt("widget", element, into=into) == "adopted"
     assert sent == [("Page.adoptNode", expected)]
 

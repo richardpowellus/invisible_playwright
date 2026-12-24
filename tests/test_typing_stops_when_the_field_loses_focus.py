@@ -14,7 +14,7 @@ from invisible_core.juggler._behaviour import PageActs
 from invisible_core.juggler.actions import ActionMissed
 
 from invisible_playwright._juggler import _credential_fill as cf
-from invisible_playwright._juggler._grapheme_keyboard import GraphemeKeyboard
+from invisible_playwright._juggler._grapheme_keyboard import GuardedKeyboard
 
 pytestmark = pytest.mark.unit
 
@@ -54,7 +54,7 @@ def _typed(conn):
 
 def _kb(answers, text):
     conn = _Conn()
-    kb = GraphemeKeyboard(conn, "S", acts=PageActs(1))
+    kb = GuardedKeyboard(conn, "S", acts=PageActs(1))
     inj = _Inj(answers)
     kb.guard = cf._FocusGuard(_Actions(inj), "F", "E", len(text))
     return conn, kb, inj
@@ -111,3 +111,18 @@ def test_a_field_that_left_the_document_stops_the_typing():
     with pytest.raises(cf.FocusLeftField):
         kb.type("xy")
     assert _typed(conn) == "x"
+
+
+def test_a_wait_for_the_focus_moves_the_rest_of_the_text_back_not_into_a_burst():
+    """⛔ Every unit has a planned instant. After a wait those instants are in
+    the past, and without `_late` the rest of the text left in one burst."""
+    import time
+    conn, kb, _ = _kb(["in", "the page itself", "the page itself",
+                       "the page itself", "in"], "abcdef")
+    at = []
+    send = conn.send
+    conn.send = lambda m, p, **kw: (at.append((p.get("type"), time.monotonic())), send(m, p, **kw))[1]
+    kb.type("abcdef", delay_ms=40)
+    downs = [t for kind, t in at if kind == "keydown"]
+    assert len(downs) == 6
+    assert min(b - a for a, b in zip(downs, downs[1:])) > 0.025

@@ -72,7 +72,7 @@ about any page-level patch, regardless of which tool applies it.
 
 ## How to actually choose
 
-- **Need Firefox specifically?** This project or [Camoufox](vs-camoufox.md). Neither
+- **Need Firefox specifically?** This project or another patched Firefox. Neither
   rebrowser-patches nor Patchright reaches this engine at all.
 - **Committed to Chromium, chasing the `Runtime.enable` leak specifically?**
   Either rebrowser-patches or Patchright fixes it, by close to the same method;
@@ -126,6 +126,6 @@ its own remaining gaps.
 
 ---
 
-*From the notes of [invisible_playwright](https://github.com/feder-cr/invisible_playwright),
+*From the notes of [invisible_playwright](https://github.com/oss-invisible/playwright),
 a Firefox patched at the C++ level, on two unrelated projects finding the same
 answer to the same leak from opposite directions.*

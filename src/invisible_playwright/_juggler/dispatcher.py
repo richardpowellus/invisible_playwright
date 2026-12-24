@@ -35,14 +35,54 @@ import contextvars
 import itertools
 import os
 import threading
+import time
 from typing import Any, Callable, Dict, List, Optional
 
-from . import perimeter
+from . import perimeter, variants
+from ._reaped import after_the_reapers
+from ._threads import ThreadStarter
 # One class for a target that is gone, raised here for a disposed object and
 # by the connection for a closed pipe. Defined there, the lower layer.
 from invisible_core.juggler.connection import TargetClosedError  # noqa: F401 - re-exported on purpose
 
 
+
+
+#: HOW MANY DISPATCHERS OF ONE BUCKET THE REGISTRY KEEPS, AS PLAYWRIGHT'S SERVER DOES
+#: (1.62, `dispatchers/dispatcher.ts` `maxDispatchersForBucket`): a bucket is the object's
+#: type - a Frame is 'MainFrame' or 'Frame' - and past its limit the oldest tenth of the
+#: bucket is disposed with `__dispose__` {reason: "gc"}, which a client reads as "collected
+#: to prevent unbounded heap growth". ONE VALUE PER TYPE, here, so it can be lowered in one
+#: place; `INVPW_GC_LIMITS="Request=1000,Response=1000"` lowers some without editing code
+#: ("default=N" changes the default).
+#:
+#: TWO DIFFERENCES FROM PLAYWRIGHT, and the only two. (1) Request, Response and Route are
+#: 2000, not 10000: a context that lives through a hundred navigations of real pages
+#: (~100 subresources each, ~200 objects per navigation) held 18,000 of them, and with real
+#: headers that is 190 MB of process (measured on a real browser, 95 navigations, one
+#: context, objects already light) against 70 MB with 2000. A client reads a request in the
+#: callback of its event (the Go client keeps none beyond it) and 2000 is ten navigations.
+#: (2) An object younger than GC_MIN_AGE_S is never collected, so what a client was just
+#: handed is valid for the length of any callback however fast the bucket fills: Playwright
+#: collects the oldest tenth whatever its age.
+GC_LIMIT_DEFAULT = 10000
+GC_LIMITS: Dict[str, int] = {"JSHandle": 100000, "ElementHandle": 100000,
+                             "Request": 2000, "Response": 2000, "Route": 2000}
+GC_MIN_AGE_S = 10.0
+
+
+def gc_limits_from_env(environ: Optional[Dict[str, str]] = None) -> Dict[str, int]:
+    """`GC_LIMITS` with the default under "default", and what `INVPW_GC_LIMITS` overrides."""
+    environ = os.environ if environ is None else environ
+    limits = dict(GC_LIMITS)
+    limits["default"] = GC_LIMIT_DEFAULT
+    for item in (environ.get("INVPW_GC_LIMITS") or "").split(","):
+        name, _, value = item.partition("=")
+        try:
+            limits[name.strip()] = max(1, int(value))
+        except ValueError:
+            continue
+    return limits
 
 
 class ProtocolException(Exception):
@@ -67,6 +107,57 @@ class ExpectNotMet(ProtocolException):
         self.details = details
         #: The call's log, which the reply carries as `log` ([B341]).
         self.log = list(log or [])
+
+
+class Deferred:
+    """An answer that comes LATER: what a command returns when it has to wait for something long and must not hold the worker that
+    took it.
+
+    ⛔ THE TRANSPORT'S WORKERS ARE FEW (`InProcessTransport.WORKERS` is 4, the remote server's 8) and shared by every command of a
+    client. A command that waits (a proxied `newContext` waits for the final UDP verdict of its proxy: ~11 s for a first endpoint)
+    held one for the whole wait, and four of them left no worker for a `page.evaluate`. A command that answers LATER hands its work to a
+    thread of its own (started by the server's one starter, like the engine reader's adoptions) and returns this object at once; the
+    worker is free, and the transport posts the reply when the work ends, the way a worker posts it (`begin`). Nothing else changes:
+    the object that answers is still the one the client addressed, and the reply is still the one with the client's id.
+
+    The work runs in the context the call had (`contextvars`: the call's log, the remote server's client), and the thread ends with
+    the work. It is counted by the server, and `Server.shutdown` waits for it (bounded) after the engine's connection is closed, so
+    a session that ends leaves none behind."""
+
+    def __init__(self, server: "Server", work: Callable[[], Any]) -> None:
+        self._server = server
+        self._work = work
+        self._context = contextvars.copy_context()
+        #: Set when the work has ended and its answer has been handed over (or when it could never begin).
+        self.finished = threading.Event()
+
+    def begin(self, done: Callable[[Any, Optional[BaseException]], None]) -> None:
+        """Run the work on its own thread and hand `done(result, failure)` its end. Called by the worker that took the command: it
+        returns at once (the thread is only queued to the starter)."""
+        server = self._server
+
+        def run() -> None:
+            try:
+                try:
+                    result = self._context.run(self._work)
+                except Exception as failure:  # noqa: BLE001 - the client is told, as for a command answered at once
+                    done(None, failure)
+                else:
+                    done(result, None)
+            finally:
+                server._deferred_ended(self)
+
+        def could_not_begin(why: str) -> None:
+            try:
+                done(None, ProtocolException("the answer could not be started: %s" % why))
+            finally:
+                server._deferred_ended(self)
+
+        if not server._deferred_begun(self):
+            self.finished.set()        # the session is ending: there is nobody to answer
+            return
+        server.thread_starter.start_built(
+            threading.Thread(target=run, name="invpw-answer-later", daemon=True), could_not_begin)
 
 
 class CallLog:
@@ -121,21 +212,18 @@ class Dispatcher:
         server.register(self)
         # ⛔ Announced BEFORE anyone can name it. See the module docstring.
         server.announce(self)
+        self.announced()
+        # And only then, as Playwright does: past the limit of its bucket the oldest are let go.
+        server.collect_stale(self._gc_bucket)
 
-    @property
-    def parent(self) -> Optional["Dispatcher"]:
-        return self._parent
+    def announced(self) -> None:
+        """The `__create__` has gone: where an object lets go of what only the
+        announcement needed (a leaf's headers, a POST body). Runs once, from
+        the constructor."""
 
-    @parent.setter
-    def parent(self, value: Optional["Dispatcher"]) -> None:
-        """⛔ RE-PARENTING MOVES THE CHILDREN INDEX TOO. A page's main frame is
-        registered under the context and adopted by the page once the page
-        exists; a plain attribute left the frame indexed under the context, so
-        closing the page disposed everything but its frame."""
-        old = getattr(self, "_parent", None)
-        self._parent = value
-        if old is not value and getattr(self, "guid", None) is not None:
-            self.server.reparent(self, old)
+    def gc_bucket(self) -> str:
+        """The bucket this object is counted in (`GC_LIMITS`): its type."""
+        return self.TYPE
 
     # ── what the protocol needs ─────────────────────────────────────────────
     @property
@@ -144,7 +232,11 @@ class Dispatcher:
         return {"guid": self.guid}
 
     def emit(self, method: str, params: Optional[Dict] = None) -> None:
-        """Fire a protocol event on this object."""
+        """Fire a protocol event on this object. One that is already disposed says
+        nothing: the client has dropped the guid, and naming it is an error there
+        (Playwright's server ignores it too, outside its own tests)."""
+        if self.disposed:
+            return
         self.server.send_up({"guid": self.guid, "method": method,
                              "params": params or {}})
 
@@ -172,22 +264,24 @@ class Dispatcher:
         params = {"reason": reason} if reason else {}
         self.server.send_up({"guid": self.guid, "method": "__dispose__",
                              "params": params})
-        children = self.server.descendants_of(self)
         self.server.unregister(self)
-        for child in children:
+        self.released()
+        for child in self.server.descendants_of(self):
             child.disposed = True
             self.server.unregister(child)
+            child.released()
 
-    @property
-    def collectable(self) -> bool:
-        """Whether the registry's cap may dispose this object to make room.
-
-        True unless a subclass knows better. See `Server.GC_LIMITS`."""
-        return True
+    def released(self) -> None:
+        """The object has left the registry, by its own `dispose` or by an
+        ancestor's cascade (which does not call `dispose` on a descendant):
+        where it lets go of what OTHER objects hold of it - an index, a list,
+        a file. Runs once."""
 
     # ── routing ─────────────────────────────────────────────────────────────
     def call(self, method: str, params: Dict) -> Any:
         name = self.METHODS.get(method)
+        if name is not None and self.answers_later(method, params):
+            return self.server.later(lambda: getattr(self, name)(params))
         if name is None:
             # ⛔ NAME THE FEATURE, not just the missing method. "Page has no
             # method X" reads like a bug in this package; "X is part of HAR,
@@ -204,34 +298,10 @@ class Dispatcher:
         return getattr(self, name)(params)
 
 
-#: Overrides the cap for Request and Response only, for a host that keeps a
-#: browser busy for hours and has the memory of a small box. See `GC_LIMITS`.
-NETWORK_GC_LIMIT_ENV = "INVISIBLE_PLAYWRIGHT_NETWORK_GC_LIMIT"
-#: Below this the oldest tenth is a handful of objects, and a page that loads a
-#: few dozen subresources at once could have one collected before it is read.
-NETWORK_GC_LIMIT_MIN = 100
-
-
-def _gc_limits(defaults: Dict[str, int]) -> Dict[str, int]:
-    """The per-TYPE caps, with the network override applied.
-
-    ⛔ A value that cannot be honoured is refused, not ignored. Ignoring it
-    would leave the host on the default it set the variable to escape - an
-    unbounded-looking 10,000 per type - with nothing to say so until it swaps.
-    """
-    limits = dict(defaults)
-    raw = os.environ.get(NETWORK_GC_LIMIT_ENV, "").strip()
-    if not raw:
-        return limits
-    try:
-        value = int(raw)
-    except ValueError:
-        value = 0
-    if value < NETWORK_GC_LIMIT_MIN:
-        raise ValueError("%s must be a whole number of at least %d, not %r"
-                         % (NETWORK_GC_LIMIT_ENV, NETWORK_GC_LIMIT_MIN, raw))
-    limits["Request"] = limits["Response"] = value
-    return limits
+    def answers_later(self, method: str, params: Dict) -> bool:
+        """Whether this call waits for something long and must be answered from a thread of its own (`Deferred`), not by the worker
+        that took it. Nothing does, unless an object says so."""
+        return False
 
 
 class Server:
@@ -239,12 +309,6 @@ class Server:
 
     def __init__(self) -> None:
         self._objects: Dict[str, Dispatcher] = {}
-        self._gc_limits = _gc_limits(self.GC_LIMITS)
-        #: parent guid -> {child guid: child}, so a dispose touches its own
-        #: subtree and nothing else. See `descendants_of`.
-        self._children: Dict[str, Dict[str, Dispatcher]] = {}
-        #: TYPE -> {guid: object}, oldest first. See `GC_LIMITS`.
-        self._buckets: Dict[str, Dict[str, Dispatcher]] = {}
         #: The guids this server has disposed, newest last.
         #:
         #: ⛔ REMEMBERED, BECAUSE FORGETTING THEM LOSES THE DIFFERENCE BETWEEN
@@ -259,6 +323,10 @@ class Server:
         #: already in flight behind it.
         self._disposed: Dict[str, None] = {}
         self._counters: Dict[str, itertools.count] = {}
+        #: bucket -> the guids of its live objects, oldest first (a dict keeps the order).
+        self._buckets: Dict[str, Dict[str, None]] = {}
+        self.gc_limits = gc_limits_from_env()
+        self.gc_min_age = GC_MIN_AGE_S
         self._lock = threading.Lock()
         self._transport: Any = None
         #: Guid "" is the Root the client creates on its own side. Nothing is
@@ -267,48 +335,65 @@ class Server:
         self._on_shutdown: list = []
         #: What `shutdown` runs after every hook. See `after_shutdown`.
         self._after_shutdown: list = []
-        #: guid -> the live impl-side object for it, or None until a
-        #: transport binds it. See `bind_twins`.
-        self._twins: Optional[Dict[str, Any]] = None
-        #: The client's `Connection.deliver_event`, or None until bound. See
-        #: `bind_twins` and `deliver`.
-        self._deliver_event: Any = None
+        #: The session tokens of the launches this server made, in order: what `after_reapers` waits for.
+        self._session_tokens: list = []
+        self._starter: Optional[ThreadStarter] = None
+        self._starter_lock = threading.Lock()
+        self._is_shut_down = False
+        #: The answers that are being worked out on a thread of their own (`later`), until each ends.
+        self._deferred: set = set()
+        #: Why a thread the starter was handed could not be started (the last few).
+        self.start_errors: list = []
 
     # ── plumbing ────────────────────────────────────────────────────────────
+    @property
+    def thread_starter(self) -> ThreadStarter:
+        """The ONE thread that starts threads for this connection: the transport's workers and every browser's reader hand theirs to it.
+
+        Built on first use, ended by `shutdown`. Served by several clients (`remote._SharedServer`) it is the same one: the server
+        is the connection's owner there too, and its browser's contexts come and go under it."""
+        with self._starter_lock:
+            if self._starter is None:
+                self._starter = ThreadStarter(self._start_failed)
+                if self._is_shut_down:
+                    self._starter.stop()
+            return self._starter
+
+    def _start_failed(self, why: str) -> None:
+        if len(self.start_errors) < 32:
+            self.start_errors.append(why)
+
+    #: How long `shutdown` waits for the answers still being worked out (`later`) once the engine's connection is closed: the longest wait of
+    #: a command (a proxy's UDP verdict ends at nICEr's schedule, ~11 s after the TCP exit is known) with a margin. Their threads are daemons:
+    #: past this the process is not held.
+    DEFERRED_WAIT_S = 15.0
+
+    def later(self, work: Callable[[], Any]) -> Deferred:
+        """The answer of a command whose `work` takes long: a call returns this instead of its result and the transport posts the reply
+        when `work` ends (see `Deferred`). Called from the worker that took the command."""
+        return Deferred(self, work)
+
+    def _deferred_begun(self, deferred: Deferred) -> bool:
+        with self._starter_lock:
+            if self._is_shut_down:
+                return False
+            self._deferred.add(deferred)
+            return True
+
+    def _deferred_ended(self, deferred: Deferred) -> None:
+        with self._starter_lock:
+            self._deferred.discard(deferred)
+        deferred.finished.set()
+
+    def _wait_for_deferred(self) -> None:
+        deadline = time.monotonic() + self.DEFERRED_WAIT_S
+        with self._starter_lock:
+            pending = list(self._deferred)
+        for deferred in pending:
+            deferred.finished.wait(max(0.0, deadline - time.monotonic()))
+
     def attach(self, transport: Any) -> None:
         self._transport = transport
-
-    def bind_twins(self, objects: Dict[str, Any], deliver_event: Any) -> None:
-        """Give this server a live view of the client's guid -> object
-        registry, and its event-delivery entry point. See
-        `InProcessTransport.bind_impl_objects`, which calls this - the
-        docstring for WHY lives there, next to its one caller."""
-        self._twins = objects
-        self._deliver_event = deliver_event
-
-    def twin(self, guid: str) -> Any:
-        """The live impl-side object for a guid this server already created,
-        or None if nothing is bound yet or the guid is unknown."""
-        return (self._twins or {}).get(guid)
-
-    def deliver(self, fn: Any, *args: Any) -> None:
-        """Call `fn(*args)` as an event, under the client's own rules for
-        what that means (see `Connection.deliver_event`). MUST be called from
-        the asyncio loop thread - use `call_soon` to get there first."""
-        self._deliver_event(fn, *args)
-
-    def run_blocking(self, fn: Any, *args: Any) -> Any:
-        """A fused dispatcher's way to run a blocking call off the loop.
-        Delegates to the transport, which owns the worker pool; see
-        `InProcessTransport.run_blocking` for why this exists and what it
-        guards against."""
-        return self._transport.run_blocking(fn, *args)
-
-    def call_soon(self, fn: Any, *args: Any) -> None:
-        """A fused dispatcher's way to hand an EVENT to the asyncio loop from
-        the connection's read-loop thread. See
-        `InProcessTransport.call_soon`."""
-        self._transport.call_soon(fn, *args)
 
     def send_up(self, message: Dict) -> None:
         if self._transport is not None:
@@ -319,60 +404,14 @@ class Server:
             counter = self._counters.setdefault(type_name, itertools.count(1))
             return "%s@%d" % (type_name.lower(), next(counter))
 
-    #: How many live objects of one TYPE are kept before the oldest tenth is
-    #: disposed with reason "gc". These are the driver's own numbers
-    #: (`maxDispatchersForBucket` in playwright-core's dispatcher.ts), and the
-    #: client already understands the result: `_connection.py` marks an object
-    #: disposed with "gc" as collected and refuses later calls on it with "The
-    #: object has been collected to prevent unbounded heap growth."
-    #:
-    #: ⛔ WITHOUT IT A REQUEST LIVES AS LONG AS ITS PAGE. Nothing disposes a
-    #: Request or a Response - Playwright does not either, and relies on this
-    #: cap - so a page that fetches in a loop kept every one, on both sides of
-    #: the in-process transport, with its headers and post body. Measured
-    #: 2026-10-16 in the shared MCP browser: one worker grew 3.5 GB in its
-    #: first hour under a Bill Pay session, most of it swapped out, with every
-    #: browser caller on the host slowed by the thrashing.
-    GC_LIMITS: Dict[str, int] = {"JSHandle": 100000, "ElementHandle": 100000}
-    GC_DEFAULT_LIMIT = 10000
-
     def register(self, obj: Dispatcher) -> None:
-        victims: list = []
+        obj._born = time.monotonic()
+        bucket = obj._gc_bucket = getattr(obj, "TYPE", "Unknown")
+        if hasattr(obj, "gc_bucket"):
+            bucket = obj._gc_bucket = obj.gc_bucket()
         with self._lock:
             self._objects[obj.guid] = obj
-            self._children.setdefault(self._parent_guid(obj), {})[obj.guid] = obj
-            bucket = self._buckets.setdefault(obj.TYPE, {})
-            bucket[obj.guid] = obj
-            limit = self._gc_limits.get(obj.TYPE, self.GC_DEFAULT_LIMIT)
-            if len(bucket) > limit:
-                # The oldest tenth, skipping what may not be collected yet: a
-                # request still in flight is named by events still to come.
-                want = max(1, limit // 10)
-                for candidate in bucket.values():
-                    if candidate is not obj and candidate.collectable:
-                        victims.append(candidate)
-                        if len(victims) >= want:
-                            break
-        # Outside the lock: dispose takes it again, and sends.
-        for victim in victims:
-            victim.dispose("gc")
-
-    def _parent_guid(self, obj: Dispatcher) -> str:
-        return obj.parent.guid if obj.parent is not None else self.root_guid
-
-    def reparent(self, obj: Dispatcher, old: Optional[Dispatcher]) -> None:
-        """Move `obj` in the children index from `old` to its current parent.
-        Called by the `Dispatcher.parent` setter, never directly."""
-        old_guid = old.guid if old is not None else self.root_guid
-        with self._lock:
-            if obj.guid not in self._objects:
-                return
-            siblings = self._children.get(old_guid)
-            if siblings is not None:
-                siblings.pop(obj.guid, None)
-                if not siblings:
-                    del self._children[old_guid]
-            self._children.setdefault(self._parent_guid(obj), {})[obj.guid] = obj
+            self._buckets.setdefault(bucket, {})[obj.guid] = None
 
     #: How many disposed guids are remembered. Large enough for any burst of
     #: in-flight calls, small enough to be free.
@@ -381,14 +420,9 @@ class Server:
     def unregister(self, obj: Dispatcher) -> None:
         with self._lock:
             self._objects.pop(obj.guid, None)
-            siblings = self._children.get(self._parent_guid(obj))
-            if siblings is not None:
-                siblings.pop(obj.guid, None)
-                if not siblings:
-                    del self._children[self._parent_guid(obj)]
-            bucket = self._buckets.get(obj.TYPE)
-            if bucket is not None:
-                bucket.pop(obj.guid, None)
+            members = self._buckets.get(getattr(obj, "_gc_bucket", None))
+            if members is not None:
+                members.pop(obj.guid, None)
             self._disposed[obj.guid] = None
             while len(self._disposed) > self.DISPOSED_MEMORY:
                 self._disposed.pop(next(iter(self._disposed)))
@@ -396,26 +430,82 @@ class Server:
     def descendants_of(self, obj: Dispatcher) -> list:
         """Everything registered whose parent chain reaches `obj`.
 
-        ⛔ INDEXED, NOT WALKED. This used to scan the whole registry and climb
-        every object's parent chain, on the reasoning that the cascade keeps
-        the registry small. It does not: Requests and Responses are never
-        disposed one by one, and every answered Route is disposed, so with
-        request bodies captured each request paid a walk over every request
-        the page had ever made. Measured 2026-10-16, a page fetching twenty
-        times a second held the server's loop at 95% CPU inside this method,
-        and a single `browser_network` call did not return in five minutes.
-        `_children` is kept by `register` and `unregister` alone, under the
-        same lock as `_objects`, so the two cannot disagree.
+        ⛔ WALKED RATHER THAN INDEXED, on purpose. A children list on every
+        dispatcher is a second place that knows the tree, and the tree already
+        lives in `parent`; keeping the two in step is precisely the kind of
+        duplication that lets one of them go stale. The walk is over the live
+        registry, which this cascade is what keeps small.
         """
-        out: list = []
         with self._lock:
-            pending = [obj.guid]
-            while pending:
-                children = self._children.get(pending.pop())
-                if children:
-                    out.extend(children.values())
-                    pending.extend(children.keys())
+            everything = list(self._objects.values())
+        out = []
+        for candidate in everything:
+            walker = candidate.parent
+            seen = set()
+            while walker is not None and id(walker) not in seen:
+                if walker is obj:
+                    out.append(candidate)
+                    break
+                seen.add(id(walker))
+                walker = walker.parent
         return out
+
+    def gc_limit(self, bucket: str) -> int:
+        return self.gc_limits.get(bucket, self.gc_limits["default"])
+
+    def collect_stale(self, bucket: str) -> None:
+        """Playwright's `maybeDisposeStaleDispatchers`: a bucket past its limit loses its
+        oldest tenth, each with `__dispose__` {reason: "gc"} and the whole subtree silently
+        (a client drops the children of a disposed object by itself)."""
+        limit = self.gc_limit(bucket)
+        with self._lock:
+            members = self._buckets.get(bucket)
+            if not members or len(members) <= limit:
+                return
+            oldest = list(itertools.islice(members, max(1, limit // 10)))
+            young = time.monotonic() - self.gc_min_age
+            victims = []
+            for guid in oldest:
+                obj = self._objects.get(guid)
+                if obj is None:
+                    continue
+                if obj._born > young:
+                    break  # the bucket is in birth order: the rest are younger
+                victims.append(obj)
+        self.dispose_many(victims, "gc")
+
+    def dispose_many(self, victims: list, reason: Optional[str]) -> None:
+        """Dispose objects and their subtrees with ONE walk of the registry (a walk per
+        object would be quadratic in a bucket of thousands). A victim under another victim
+        is dropped by the cascade and says nothing of its own: the client would have no
+        guid for it."""
+        ids = {id(v) for v in victims}
+        params = {"reason": reason} if reason else {}
+        for victim in victims:
+            walker, covered = victim.parent, False
+            while walker is not None:
+                if id(walker) in ids:
+                    covered = True
+                    break
+                walker = walker.parent
+            if covered or victim.disposed:
+                continue
+            victim.disposed = True
+            self.send_up({"guid": victim.guid, "method": "__dispose__", "params": params})
+            self.unregister(victim)
+            victim.released()
+        with self._lock:
+            everything = list(self._objects.values())
+        for candidate in everything:
+            walker, seen = candidate.parent, set()
+            while walker is not None and id(walker) not in seen:
+                if id(walker) in ids:
+                    candidate.disposed = True
+                    self.unregister(candidate)
+                    candidate.released()
+                    break
+                seen.add(id(walker))
+                walker = walker.parent
 
     def announce(self, obj: Dispatcher) -> None:
         """Emit `__create__` for a new object, parented where the client can
@@ -446,6 +536,21 @@ class Server:
         """
         self._after_shutdown.append(step)
 
+    def note_session_token(self, token: Any) -> None:
+        """A launch was made under ``token`` (a `SessionToken` or its value): its reaper is one of those `after_reapers` waits for."""
+        value = getattr(token, "value", token)
+        if value and value not in self._session_tokens:
+            self._session_tokens.append(value)
+
+    def after_reapers(self, step: Callable[[], None]) -> None:
+        """Like `after_shutdown`, for a step that is slow or waits for something (a folder's removal): it is run once the
+        session's reapers are done with the launches (`_reaped.after_the_reapers`), never on the shutdown thread that the user's
+        stop waits for. With no reaper it runs there, as `after_shutdown` runs it.
+
+        ⛔ THE TOKENS ARE READ WHEN THE SHUTDOWN RUNS THE STEP, not now: the folders are made by a context, after the launch
+        that gives the reaper its token, and the reaper itself exists only once the hooks have closed the connection."""
+        self.after_shutdown(lambda: after_the_reapers(step, *self._session_tokens))
+
     def shutdown(self) -> None:
         for hook in reversed(self._on_shutdown):
             try:
@@ -462,6 +567,14 @@ class Server:
             except Exception:
                 pass
         self._after_shutdown.clear()
+        # The engine's connection is closed (the hooks above): an answer still being worked out fails at its next command, and the wait
+        # of its own (a measurement) is the only thing left to wait for.
+        self._wait_for_deferred()
+        with self._starter_lock:
+            self._is_shut_down = True
+            starter = self._starter
+        if starter is not None:
+            starter.stop()
 
     # ── the entry point ─────────────────────────────────────────────────────
     def handle(self, message: Dict) -> Any:
@@ -490,6 +603,10 @@ class Server:
                 "no object %r to answer %r: it was never created"
                 % (guid, method))
         metadata = message.get("metadata") or {}
+        # ⛔ THE VERSIONS OF THE PROTOCOL ARE FOLDED HERE, once, before any
+        # operation reads a parameter: see `variants.py`. A refusal of a
+        # command this server does not serve is raised from there.
+        params = variants.to_internal(method, params, metadata)
         token = _CURRENT_CALL.set(CallLog(metadata.get("title") or method or ""))
         try:
             return obj.call(method, params)

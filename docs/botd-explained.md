@@ -165,11 +165,11 @@ see.
   release and read which detectors fired rather than only the verdict.
 
 **See also:** [what sannysoft checks](sannysoft-explained.md), which is the older
-list of the same kind, and [how CreepJS detects tampering](creepjs-explained.md),
+list of the same kind, and [how a consistency checker detects tampering](consistency-checker-explained.md),
 which takes the consistency idea considerably further.
 
 ---
 
-*From the notes of [invisible_playwright](https://github.com/feder-cr/invisible_playwright).
+*From the notes of [invisible_playwright](https://github.com/oss-invisible/playwright).
 We gate every release on BotD, so the detector names and the compared values above
 come out of its source and not out of memory.*

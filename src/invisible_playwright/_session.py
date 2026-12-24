@@ -11,7 +11,7 @@ That is a defect GENERATOR, and it has already produced three:
 
   * the 0.4.0 process-leak fix reached the sync class only, and shipped to the
     other half of the users under a release note saying it was fixed;
-  * `INVPW_TRUE_HEADLESS`, a documented env var, worked on the async API alone;
+  * `INVPW_TRUE_HEADLESS`, a documented env var, worked on the async API alone (it is retired now: see below);
   * `_build_prefs` was a method on one side and twenty inline lines on the other.
 
 Anything here must stay free of Playwright imports: it is the part that has
@@ -20,13 +20,14 @@ the two classes is `await`, and nothing else belongs in this file.
 """
 from __future__ import annotations
 
+import asyncio
 import os
-from ._cursor import (ENGINE_BINARY,
-                      ENGINE_PYTHON,
+from ._cursor import (ENGINE_PYTHON,
                       enable_for as _enable_cursor_engine,
                       max_seconds_for as _cursor_max_seconds)
 from ._engine import resolve_executable
-from ._juggler.server import MOTION_BUDGET_PREF, SESSION_SEED_PREF
+from ._juggler.server import (COMPOSED_PREF, MOTION_BUDGET_PREF, POINTER_PREF, SESSION_SEED_PREF, UDP_EXIT_PREF, UDP_STUN_PREF,
+                              declared_viewport, merged_context_kwargs)
 from typing import Any, Dict, Optional
 
 from invisible_core import compose_session_prefs, context_geometry, make_virtual_display
@@ -35,51 +36,83 @@ from invisible_core.launch import (FontManifestMismatch,
                                    cached_font_manifest_path,
                                    verify_font_manifest)
 
-__all__ = ["build_prefs", "true_headless_requested", "TRUE_HEADLESS_ENV",
+__all__ = ["build_prefs", "refuse_retired_true_headless", "TRUE_HEADLESS_ENV",
            "ProxyEgressDrifted", "egress_ancora_valido"]
 
-#: Opt-in to real headless. Read HERE rather than in one of the two classes,
-#: because reading it in one of them is exactly how it came to work on the async
-#: API only.
-#:
-#: ⛔ THE REASON THIS USED TO BE A WORKAROUND IS NOW KNOWN, AND FIXED. This
-#: comment said: "the default headful+cloak path intermittently hangs
-#: launch_persistent_context on Windows (~40%, a window/compositor race with a
-#: persistent profile); true headless ... is reliable". It had the right
-#: neighbourhood - window and compositor - and no mechanism, so it stood as an
-#: escape hatch for months.
-#:
-#: The mechanism, measured 2026-08-14: Windows declared the chrome window FULLY
-#: OCCLUDED and in the hanging runs the verdict was never revoked
-#: (`nsWindow::NotifyOcclusionState() mIsFullyOccluded 1` with no later 0). An
-#: inactive BrowsingContext never paints, so delayed startup never finishes,
-#: `browser-delayed-startup-finished` never fires, no target is created and the
-#: launch times out at 180 s. True headless was reliable for a reason nobody had
-#: named: there is no window to occlude.
-#:
-#: Fixed by `widget.windows.window_occlusion_tracking.enabled=false`, applied to
-#: EVERY session by invisible_core - 24 relaunches out of 24 against 6 hangs in 9.
-#: So this variable is no longer a workaround for that hang; it remains as a
-#: deliberate choice of a different rendering path. Full account:
-#: `71-bug-archive.md` [B150].
+#: The name of a retired variable. This product runs ONE path, the tested one: a real browser window on a hidden display. The
+#: variable used to opt into a different rendering path (Firefox `-headless`, no window at all); that path is gone, and a variable
+#: that is set and no longer does anything is a setting that does nothing while the caller believes it does something, so it is
+#: refused at launch (`refuse_retired_true_headless`), never ignored. Read HERE rather than in one of the two classes: reading it
+#: in one of them is exactly how it once came to work on the async API only.
 TRUE_HEADLESS_ENV = "INVPW_TRUE_HEADLESS"
 
 
-def true_headless_requested(env: Optional[Dict[str, str]] = None) -> bool:
-    return (env if env is not None else os.environ).get(TRUE_HEADLESS_ENV) == "1"
+def udp_stun_list(servers: Optional[Any]) -> Optional[list]:
+    """The `udp_stun_servers=` of a launch, validated by the core ("ip:port" IPv4 literals; a name or a bad port
+    raises ValueError naming the parameter) and normalised to "ip:port" strings; None for the two public defaults."""
+    if servers is None:
+        return None
+    from invisible_core._udp_exit import stun_servers
+    return ["%s:%d" % server for server in stun_servers(servers)]
+
+
+def session_geo(timezone: str, proxy: Optional[Dict[str, str]], locale: Any,
+                seed: Optional[int] = None):
+    """`invisible_core.prepare_session_geo`, the one network step of composing a
+    session (the egress IP). One name, so a hermetic test replaces it alone.
+    The seed places the session on the map (the declared position)."""
+    from invisible_core import prepare_session_geo
+    return prepare_session_geo(timezone, proxy, locale, seed=seed)
+
+
+def default_session(executable: Optional[str] = None,
+                    proxy: Optional[Dict[str, str]] = None) -> "tuple[Dict[str, Any], Dict[str, str]]":
+    """The session `InvisiblePlaywright()` composes with the server's defaults (a new
+    seed, the launch's proxy, locale "auto", humanize off: the default of `launch_server`, the
+    other entry that is a server), as (prefs, the variables of its environment).
+
+    The variables are what `build_env` adds to an environment, composed onto an
+    empty one: the font manifest, the WebRTC declaration, the display backend.
+    What `server.session_for_launch` gives a launch that names no session."""
+    from .launcher import InvisiblePlaywright
+    session = InvisiblePlaywright(binary_path=executable, humanize=False, proxy=proxy or None)
+    geo = session_geo(session._timezone, session._proxy, session._locale_requested,
+                      seed=session.seed)
+    session._timezone, session._locale = geo.timezone, geo.locale
+    session._udp_exit = geo.udp_exit
+    session._geolocation = geo.geolocation_override()
+    prefs = session._build_prefs()
+    env = build_env(network_declared=declared_network(session), profile=session._profile,
+                    executable=executable, base_env={})
+    return prefs, env
+
+
+def declared_network(session: Any) -> str:
+    """The host network this session declares to the engine (the value of
+    STEALTHFOX_WEBRTC_NETWORK), drawn from its seed, with or without a proxy."""
+    from invisible_core import network_to_declare
+    return network_to_declare(session.seed)
+
+
+def refuse_retired_true_headless(env: Optional[Dict[str, str]] = None) -> None:
+    """Raise ValueError when the retired `INVPW_TRUE_HEADLESS` is set to anything but empty.
+
+    Called first by every entry point (sync, async, the server's launch), before the network, a display or a process is
+    started, so the refusal costs nothing and leaves nothing behind."""
+    if (env if env is not None else os.environ).get(TRUE_HEADLESS_ENV):
+        raise ValueError(
+            "invisible_playwright: %s is set, but it was retired in this version. This product always runs a real "
+            "browser window on a hidden display; there is no other mode to choose. Unset %s."
+            % (TRUE_HEADLESS_ENV, TRUE_HEADLESS_ENV))
 
 
 #: The IANA -> POSIX conversion comes from the core, which is where the table
 #: lives. It was duplicated here byte-for-byte - ten entries, including the
 def build_env(
     *,
-    #: The address to DECLARE as srflx, or None to declare nothing and let the
-    #: real one through. ⛔ This is NOT the egress IP: it is a DECISION the
-    #: core makes in a single place, looking at the capabilities of the egress
-    #: (`SessionGeo.srflx_to_declare`). The old name, `egress_ip`, said
-    #: something else and made the rule look like "there's a proxy -> declare
-    #: it", which is the wrong question.
-    srflx_declared: Optional[str],
+    #: The host network the engine reads (STEALTHFOX_WEBRTC_NETWORK), drawn from
+    #: the session seed (`declared_network`); None declares nothing.
+    network_declared: Optional[str],
     profile: Any = None,
     executable: Optional[str] = None,
     base_env: Optional[Dict[str, str]] = None,
@@ -140,7 +173,7 @@ def build_env(
                     f"(e.g. {missing[:3]}). Engine: {executable}. The metrics "
                     f"would describe fonts that are not there.")
         manifest_path = cached_font_manifest_path(manifest)
-    return build_launch_env({}, srflx_declared=srflx_declared,
+    return build_launch_env({}, network_declared=network_declared,
                             manifest_path=manifest_path, base_env=base_env,
                             display_env=display_env)
 
@@ -156,6 +189,9 @@ def build_prefs(
     humanize: Any,
     show_cursor: Optional[bool] = None,
     session_seed: Optional[int] = None,
+    udp_stun_servers: Optional[Any] = None,
+    udp_exit: Optional[str] = None,
+    preload_newtab: Optional[bool] = None,
 ) -> Dict[str, Any]:
     """Fingerprint prefs plus the humanize toggle, which is always set explicitly.
 
@@ -172,13 +208,9 @@ def build_prefs(
     #
     # What stays here is this path's DELIVERY and its two decisions:
     #
-    #   humanize   The pref selects WHICH generator runs, not whether motion
-    #              happens. While the wrapper draws the path it must be false,
-    #              or every waypoint we send would itself be expanded into a
-    #              path by the browser. `max_seconds_for` is applied HERE rather
-    #              than passing `humanize` through, because a falsy-but-numeric
-    #              cap with the binary engine selected has to mean the default,
-    #              not "off".
+    #   humanize   Always false: the wrapper draws the path, and a true value
+    #              would make the browser expand every waypoint we send into a
+    #              path of its own.
     #   show_cursor  Passed through UNTRANSLATED, and that is the difference
     #              from the line above: `humanize` needs a decision here
     #              because two engines compete for it, while the visible dot
@@ -200,9 +232,10 @@ def build_prefs(
         # workarounds meant for that desktop apply only then. Nothing here
         # reads the platform: the fact travels, not a prediction of it.
         virtual_display=virtual_display,
-        humanize=(_cursor_max_seconds(humanize)
-                  if cursor_engine == ENGINE_BINARY else False),
+        humanize=False,
         show_cursor=show_cursor,
+        # None (the caller did not say) writes nothing in the core; False / True are declarations.
+        preload_newtab=preload_newtab,
     ).prefs
     # ⛔ THE TYPING SEED RIDES IN THE PREFS AND NEVER REACHES THE PROFILE.
     #
@@ -217,22 +250,40 @@ def build_prefs(
     # It follows `humanize`, like the cursor: a caller who turned human motion
     # off asked for a machine, and giving them a hand on the keyboard anyway
     # would be a second answer to a question they already answered.
-    # ⛔ AND THE MOTION BUDGET RIDES WITH IT, under exactly the same condition,
-    # for the one pointer movement the client cannot wrap: the travel of a drag,
-    # which happens with the button already down and whose far end is only
-    # resolved after the press. That movement is generated inside the server,
-    # so without this the caller's `humanize=<n>` would cap every click and be
-    # ignored by every drag.
+    # ⛔ AND THE MOTION BUDGET RIDES WITH IT, under exactly the same condition:
+    # it caps the walk the server draws before every pointer action
+    # (`_juggler/pointer.py`) and the travel of a drag, which happens with the
+    # button already down and whose far end is only resolved after the press.
+    # Both are generated inside the server, so the caller's `humanize=<n>` caps
+    # every click and every drag, whichever client sent them.
     #
     # The condition is shared and not merely similar: the server draws a path
     # only when it has the seed, so a budget without one would cap a movement
     # nobody is making.
     #
+    # ⛔ AND WHO DRAWS THE WALK TRAVELS TOO (`POINTER_PREF`): with the seed
+    # alone the server could not tell the Python generator from
+    # `INVPW_CURSOR_ENGINE=off`, and would draw a walk nobody asked for.
+    #
     # Milliseconds, and an int: Gecko has no float pref type, and `1.0` written
     # as a number arrives with the right value and the wrong type - the defect
     # `ui.textScaleFactor` had.
+    # The persona's keyboards are in the prefs already: the core declares them
+    # with the language and country (invisible_core.prefs._apply_locale).
+    prefs[COMPOSED_PREF] = True
+    # ⛔ THE STUN SERVERS OF THE UDP-EXIT MEASUREMENT ride here for the server only (`UDP_STUN_PREF`): `op_launch`
+    # takes the key out before the profile is written, as it does the seed. Not written when the launch named none.
+    if udp_stun_servers:
+        prefs[UDP_STUN_PREF] = ",".join(udp_stun_servers)
+    # ⛔ AND THE VERDICT OF THAT MEASUREMENT (`SessionGeo.udp_exit`) rides with it (`UDP_EXIT_PREF`): the core keeps no verdict
+    # in memory, so the server is told it here, and `op_launch` takes the key out as it does the list. Not written when nothing
+    # was measured.
+    prefs.pop(UDP_EXIT_PREF, None)        # never what a caller wrote among its own prefs: only the measurement
+    if udp_exit:
+        prefs[UDP_EXIT_PREF] = udp_exit
     if session_seed is not None and humanize:
         prefs[SESSION_SEED_PREF] = int(session_seed)
+        prefs[POINTER_PREF] = cursor_engine == ENGINE_PYTHON
         prefs[MOTION_BUDGET_PREF] = int(round(
             _cursor_max_seconds(humanize) * 1000.0))
     return prefs
@@ -244,16 +295,14 @@ class ProxyEgressDrifted(RuntimeError):
     This is not a condition the product can recover from, and it is deliberate
     that it is an error instead of a silent update.
 
-    The IP we declare to the engine for the WebRTC srflx candidate is
-    discovered ONCE, at launch. If the egress changes afterwards, the page
-    exits from one address and WebRTC announces another: it is exactly the
-    comparison detectors make ("WebRTC IP doesn't match your Remote IP"), and
-    no Firefox on a real connection produces it.
+    The timezone and the locale are decided ONCE, at launch, from the egress
+    country. If the egress moves afterwards, the page exits from one place
+    while the timezone and the language still describe another: a mismatch no
+    real connection produces.
 
-    Updating the value on the fly would be worse, not better: the site would
-    see the WebRTC IP change before its own eyes mid-session, which is just as
-    unnatural a signal. If the egress does not hold for the duration of the
-    session, that proxy is not sticky and is not usable for this purpose.
+    Updating them on the fly would be just as unnatural (the site would see
+    them change mid-session). If the egress does not hold for the duration of
+    the session, that proxy is not sticky and is not usable for this purpose.
 
     Measured on 2026-08-25: the two providers tried both declare sessions
     sticky by TIME (60 minutes at most for one, a sliding timeout for the
@@ -267,9 +316,9 @@ class ProxyEgressNonVerificabile(RuntimeError):
 
     This is not drift and it is not parity: it is absence of measurement. A
     proxy that does not answer the probe for several checks in a row is not a
-    proxy that holds, it is a proxy we are flying blind on while the engine
-    keeps declaring to every page an address that nobody is confirming any
-    more.
+    proxy that holds, it is a proxy we are flying blind on while the timezone
+    and the locale, decided from the egress at launch, go on being declared
+    to every page with nobody confirming the egress they came from any more.
     """
 
 
@@ -328,7 +377,7 @@ class CommonLaunch:
     ⛔ THE DUPLICATION THIS CLOSES IS THE ONE THIS FILE WAS CREATED FOR, and it
     survived the file's own creation. `_session` was written on 2026-07-27 to
     hold what the sync and async classes share, and it did extract the
-    functions - `build_env`, `build_prefs`, `true_headless_requested`. What it
+    functions - `build_env`, `build_prefs`. What it
     left behind were the METHODS that call them: six of them, in both classes,
     with bodies that are identical byte for byte once the docstrings are
     removed. 222 lines saying the same thing twice.
@@ -339,19 +388,34 @@ class CommonLaunch:
     ratios between 32% and 69% - was entirely comments worded differently.
 
     ⛔ AND THE COST OF THE SPLIT IS NOT HYPOTHETICAL. The three defects listed
-    at the top of this file all have the same shape, and one of them is in the
-    code that moved here: `INVPW_TRUE_HEADLESS` was honoured by the async class
-    alone, so a documented environment variable worked or not depending on
-    which entry point the caller had picked.
+    at the top of this file all have the same shape: a documented knob that
+    worked or not depending on which entry point the caller had picked.
 
     ⛔ WHAT THIS CLASS EXPECTS, said out loud because a mixin's contract is
     otherwise invisible: both subclasses set `seed`, `_binary_path`,
     `_cursor_engine`, `_extra_prefs`, `_headless`, `_humanize`,
     `_lifetime_guard`, `_locale` (the core's SessionLocale, None until
     `__enter__` decides it), `_profile`, `_session_token`, `_show_cursor`,
-    `_srflx_declared`, `_timezone` and `_virtual_display` in their own
-    `__init__`. They already did, identically, which is why this works at all.
+    `_network_declared`, `_timezone` and `_virtual_display` in their own
+    `__init__`; `_geolocation` (the position the session declares, the
+    ``geolocation`` object of a context, None until `__enter__` decides it
+    and when the exit has no point) is the class default below. They already did, identically, which is why this works at all.
     """
+
+    #: The position this session declares to the engine
+    #: (``SessionGeo.geolocation_override()``: latitude, longitude, accuracy),
+    #: or None. Set by `__enter__` from the egress, like `_timezone`.
+    _geolocation: Optional[Dict[str, float]] = None
+
+    #: Where this session measures a SOCKS5 proxy's UDP exit from: the ``udp_stun_servers=`` of the launch, as
+    #: "ip:port" strings (validated by the core), or None for the two public defaults. Kept on the session so the
+    #: launch geo step and the browser's later context proxies use the same list.
+    _udp_stun_servers: Optional[list] = None
+
+    #: What the launch's geo step measured of the SOCKS5 proxy's UDP exit (``SessionGeo.udp_exit``: ``coherent``, ``no``,
+    #: ``unmeasured``), or None when nothing was measured. Set by `__enter__` with the timezone; it travels to the server in
+    #: the prefs (`UDP_EXIT_PREF`) because the core remembers none.
+    _udp_exit: Optional[str] = None
 
     def _resolve_headless(self) -> bool:
         """Translate the user's ``headless`` flag.
@@ -366,27 +430,79 @@ class CommonLaunch:
         ``self._virtual_display`` is the fact ``_build_prefs`` reads to decide
         whether the desktop workarounds apply (B172).
         """
-        if not self._headless:
-            return False
-        # Opt-in TRUE headless, shared with the async class. It existed on the
-        # async API ONLY until 2026-07-27: a documented env var that worked
-        # depending on which entry point the caller happened to pick, which is
-        # the same drift that shipped the process-leak fix to half the users.
-        if true_headless_requested():
-            return True
-        vd = make_virtual_display()
+        pw_headless, vd = self._plan_headless()
         if vd is not None:
             vd.start()
             self._virtual_display = vd
-        return False
+        return pw_headless
+
+    def _plan_headless(self) -> "tuple[bool, Any]":
+        """THE decision, made once for both APIs: ``(pw_headless, display)``.
+
+        ``pw_headless`` is what Playwright is told; ``display`` is the hidden
+        surface the caller must START (and then record in
+        ``self._virtual_display``, which `_build_prefs` reads), or None when
+        none is wanted: headless off, or a platform
+        with no display to make. The two callers only decide WHERE the start
+        runs - inline in the sync client, in a worker in the async one - so
+        the decision cannot drift between them (B172 was one such drift).
+        """
+        if not self._headless:
+            return False, None
+        return False, make_virtual_display()
+
+    async def _resolve_headless_async(self) -> bool:
+        """`_resolve_headless` for the async API: the display starts in a worker.
+
+        Starting the surface is a blocking call - on Linux it spawns an Xvfb
+        and waits for it to report ready (~75 ms measured, seconds on a loaded
+        host) - and `__aenter__` made it on the user's loop, so every other
+        browser of the process stood still for that long, `headless=True`
+        or not. The surface is the same and is still created before the prefs
+        are composed; only the thread changes. The sync API keeps the direct
+        call: nothing else runs on its thread.
+        """
+        pw_headless, vd = self._plan_headless()
+        if vd is None:
+            return pw_headless
+        started = asyncio.ensure_future(asyncio.to_thread(vd.start))
+        try:
+            await asyncio.shield(started)
+        except asyncio.CancelledError:
+            # The worker cannot be interrupted and may yet create the surface
+            # for a launch nobody is waiting for: release it when it ends.
+            loop = asyncio.get_running_loop()
+
+            def release(done: "asyncio.Future") -> None:
+                if not done.cancelled() and done.exception() is None:
+                    loop.run_in_executor(None, vd.stop)
+
+            started.add_done_callback(release)
+            raise
+        self._virtual_display = vd
+        return pw_headless
+
+    def _take_display(self) -> Any:
+        """THE release, made once for both APIs: the hidden surface this session started, taken out of it (None when there is none).
+
+        The counterpart of `_plan_headless`: the two teardowns only decide WHERE the stop runs - inline in the sync client, off the
+        loop in the async one. Stopping waits for the Xvfb to exit (`Popen.wait`, a loop of sleeps on POSIX), and on the user's loop
+        that wait held every other browser of the process (e2e Linux, run 43701692047)."""
+        display, self._virtual_display = self._virtual_display, None
+        return display
 
     def _default_context_kwargs(self) -> Dict[str, Any]:
         # The screen and viewport in CSS pixels, derived once in the core:
         # the profile's screen is the PANEL, and until wrapper 0.28.0 the
         # panel's device pixels went out here as CSS (screen.width 1920 at
         # DPR 1.25).
+        geometry = context_geometry(self._profile)
         kwargs: Dict[str, Any] = {
-            **context_geometry(self._profile),
+            **geometry,
+            # ⛔ THE VIEWPORT IS MARKED AS THE CORE'S, not the user's: a viewport the user passes to `new_context` / `new_page` replaces
+            # this one whole, mark included, so what reaches the server without the mark is a choice. A popup that names no size is
+            # pinned to a chosen viewport as in Playwright and left to its own window under this one (`declared_viewport`).
+            "viewport": declared_viewport(geometry["viewport"]),
             # ⛔ device_scale_factor and color_scheme are NO LONGER passed.
             # They were a second source for two facts invisible_core already
             # declares (layout.css.devPixelsPerPx and, since 2026-08-24,
@@ -408,13 +524,23 @@ class CommonLaunch:
         # None before __enter__ has decided.
         if self._locale is not None:
             kwargs["locale"] = self._locale.primary
+        # The position the core declares for this machine. It travels as the
+        # standard `geolocation` context option, so the engine gets
+        # `Browser.setGeolocationOverride` for EVERY context (the default one
+        # and each `new_context`/`new_page`), a caller's own `geolocation=`
+        # wins like any other default, and the PERMISSION is not granted here:
+        # the page's grant (the caller's `grant_permissions`) is what makes the
+        # engine answer. The override belongs to each context (Juggler keys it
+        # by `browserContextId`), so a context that closes takes its own with it.
+        if self._geolocation is not None:
+            kwargs["geolocation"] = dict(self._geolocation)
         return kwargs
 
     def _build_env(self, prefs: Dict[str, Any]) -> Dict[str, str]:
         """Env for the Firefox subprocess, then stamped with this session's token.
 
         The body is `build_env`, shared with the async class - it was
-        written twice, identically, and the WebRTC pair is a contract with the
+        written twice, identically, and the WebRTC declaration is a contract with the
         binary, so two landing sites meant two chances to miss a change.
 
         The token stamp stays here because it is the only genuinely per-session
@@ -423,7 +549,7 @@ class CommonLaunch:
         """
         vd = self._virtual_display
         return self._session_token.stamp(
-            build_env(srflx_declared=self._srflx_declared,
+            build_env(network_declared=self._network_declared,
                       profile=self._profile,
                       executable=resolve_executable(self._binary_path),
                       display_env=vd.launch_env() if vd is not None else None))
@@ -446,6 +572,9 @@ class CommonLaunch:
             humanize=self._humanize,
             show_cursor=self._show_cursor,
             session_seed=self.seed,
+            udp_stun_servers=self._udp_stun_servers,
+            udp_exit=self._udp_exit,
+            preload_newtab=self._preload_newtab,
         )
 
     def _arm_cursor_engine(self, owner: Any) -> None:
@@ -464,24 +593,3 @@ class CommonLaunch:
         _enable_cursor_engine(
             owner, seed=self.seed, max_seconds=_cursor_max_seconds(self._humanize)
         )
-
-    def _bind_process_tree(self) -> None:
-        """Tie the browser tree to this process's lifetime, at the OS level.
-
-        MEASURED before being written, because the first attempt at this fixed
-        a path that was not broken: an exception out of the `with` block does
-        NOT leak - __exit__ runs and Playwright cleans up, zero survivors over
-        an interleaved A/B. The leak is the killed-runner path, where __exit__
-        never executes at all: launch, kill the runner, and eight processes
-        were still alive; twelve on the second attempt. Nothing written inside
-        _teardown can reach that, so the guarantee comes from a Windows job
-        object that the kernel empties when this process's handle closes,
-        however this process ends.
-
-        Best-effort by construction: a failure here leaves the pre-existing
-        behaviour rather than breaking a launch that is otherwise fine.
-        """
-        try:
-            self._lifetime_guard.bind(self._session_token)
-        except Exception:
-            pass

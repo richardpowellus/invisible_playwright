@@ -20,6 +20,7 @@ import urllib.parse
 
 import pytest
 
+import _os_cursor
 from invisible_playwright import InvisiblePlaywright
 
 
@@ -140,6 +141,8 @@ def _humanize_move_count(firefox_binary, humanize):
             "<div id=d style='width:600px;height:400px' "
             "onmousemove=\"window.__n=(window.__n||0)+1\">x</div>"
         ))
+        # A native move of the OS cursor would count among the page's mousemoves (`off <= 2` below); it is parked outside the window (tests/_os_cursor.py).
+        _os_cursor.require_outside()
         page.mouse.move(10, 10)
         page.evaluate("window.__n = 0")
         page.mouse.move(500, 300)
@@ -201,11 +204,11 @@ def test_hover_triggers_mouseenter(firefox_binary):
         # Wait for the event rather than reading immediately: under load / on a
         # virtual display the mouseenter can land a beat after hover() returns,
         # which made an instant read flaky. wait_for_function still fails (times
-        # out) if mouseenter genuinely never fires. Timeout is generous (10s) so a
+        # out) if mouseenter genuinely never fires. Timeout is generous (30s) so a
         # busy full-suite run - where browser startup + CPU contention can push
         # the event past a tight 5s window - doesn't flake; the event itself fires
         # in well under a second when run in isolation.
-        page.wait_for_function("() => window.__h === true", timeout=10_000)
+        page.wait_for_function("() => window.__h === true", timeout=30_000)
 
 
 # ────────────────────────────────────────────────────────────────────

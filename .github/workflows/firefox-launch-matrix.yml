@@ -28,6 +28,14 @@ on:
 permissions:
   contents: read
 
+# Engine and GeoIP downloads go through the release API with this token.
+# Anonymous requests share a 60-an-hour limit per runner address and are the
+# ones GitHub drops first when it is degraded (2026-11-08: timeouts for
+# unauthenticated users failed the gates three times). user-install.yml stays
+# anonymous on purpose: it is the user's path.
+env:
+  GITHUB_TOKEN: ${{ github.token }}
+
 jobs:
   # `pip install .` below resolves `invisible-core==N.M.0` from the package
   # index, and the core is published BEFORE this package. This gate answers
@@ -42,6 +50,11 @@ jobs:
     needs: core-on-index
     if: needs.core-on-index.outputs.available == 'true'
     runs-on: ${{ matrix.os }}
+    # TEMP and TMP on D:\a\_temp (the runner's temp folder): the Firefox profiles land in TEMP and on C: they saturate the disk (queue up to 144,
+    # latencies up to 4 s, parent main thread still 40-60 s). On the job, not in a step: `runner.temp` is not readable in a job's `env`.
+    env:
+      TEMP: 'D:\a\_temp'
+      TMP: 'D:\a\_temp'
     strategy:
       fail-fast: false
       matrix:
@@ -52,10 +65,10 @@ jobs:
         python: ["3.12"]
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4 (v4.4.0)
 
       - name: Set up Python ${{ matrix.python }}
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5 (v5.6.0)
         with:
           python-version: ${{ matrix.python }}
           cache: pip
@@ -138,7 +151,7 @@ jobs:
 
       - name: Upload diagnostics on failure
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4 (v4.6.2)
         with:
           name: launch-failure-${{ matrix.os }}-py${{ matrix.python }}
           path: |

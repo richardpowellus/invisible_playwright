@@ -13,7 +13,7 @@ from invisible_core.juggler._behaviour import PageActs
 from invisible_core.juggler.keyboard import Keyboard
 
 from invisible_playwright._juggler._grapheme_keyboard import (
-    COPIED_TYPE_SHA256, GraphemeKeyboard, core_type_sha256, install)
+    REPLACES_CORE_TYPE, GuardedKeyboard, install)
 from invisible_playwright._juggler._graphemes import graphemes
 
 pytestmark = pytest.mark.unit
@@ -28,7 +28,7 @@ class _Fake:
         return {}
 
 
-def _kb(cls=GraphemeKeyboard):
+def _kb(cls=GuardedKeyboard):
     c = _Fake()
     return c, cls(c, "S", acts=PageActs(1))
 
@@ -80,26 +80,34 @@ def test_a_base_with_a_combining_mark_is_not_a_key_then_a_mark():
     assert _what(c.sent) == [("insert", "é")]
 
 
+def _plain(sent):
+    """What was sent, without the stroke's id (one per stroke, by design)."""
+    return [(m, {k: v for k, v in p.items() if k != "stroke"}) for m, p in sent]
+
+
 @pytest.mark.parametrize("text", [
     "Brett's Biltong!\n\nWhile stocks last.", "café 中a\U0001f600", "ABC !! a@b",
 ])
-def test_text_without_clusters_sends_what_the_core_sent(text):
-    if core_type_sha256() != COPIED_TYPE_SHA256:
-        pytest.skip("the copied loop is only installed on the core it was copied from")
+def test_text_without_clusters_sends_what_the_core_sends(text):
     new_c, new = _kb()
     old_c, old = _kb(Keyboard)
     new.type(text)
     old.type(text)
-    assert new_c.sent == old_c.sent
+    assert _plain(new_c.sent) == _plain(old_c.sent)
 
 
-def test_it_is_installed_on_the_core_it_was_copied_from_and_only_there():
-    """⛔ When this fails the core's `Keyboard.type` changed (the pin moved):
-    drop the fork copy if the core now types clusters itself, or port
-    `GraphemeKeyboard` to the new loop and update COPIED_TYPE_SHA256."""
-    assert core_type_sha256() == COPIED_TYPE_SHA256, (
-        "the core's Keyboard.type is not the one _grapheme_keyboard copies")
-    c = _Fake()
-    kb = Keyboard(c, "S", acts=PageActs(1))
+def test_the_core_or_the_fork_types_clusters_and_not_both():
+    """⛔ When this fails the pinned core changed `Keyboard.type` without
+    typing clusters: port `_type_clusters` to the new loop. When the core does
+    type them, drop `_type_clusters` and `_graphemes`; the guard stays."""
+    c, kb = _kb(Keyboard)
+    kb.type("🇿🇦")
+    core_does = _what(c.sent) == [("insert", "🇿🇦")]
+    assert core_does is not REPLACES_CORE_TYPE
+
+
+def test_it_is_installed_on_the_core_keyboard_only():
+    kb = Keyboard(_Fake(), "S", acts=PageActs(1))
     assert install(kb) is True
-    assert type(kb) is GraphemeKeyboard
+    assert type(kb) is GuardedKeyboard
+    assert install(kb) is False

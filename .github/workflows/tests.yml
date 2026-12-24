@@ -15,9 +15,20 @@ permissions:
 # cancelled one by one - which left the run marked failed even though nothing
 # had actually failed. Keyed by workflow + ref so tests and e2e never cancel
 # each other; only an older run of THIS workflow on the same branch is replaced.
+# A newer push to a pull request cancels the run it supersedes. Never on main:
+# outside a pull request the group is unique to the run (`github.run_id`), so
+# every commit of main keeps its own finished run (see e2e.yml for why).
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+# Engine and GeoIP downloads go through the release API with this token.
+# Anonymous requests share a 60-an-hour limit per runner address and are the
+# ones GitHub drops first when it is degraded (2026-11-08: timeouts for
+# unauthenticated users failed the gates three times). user-install.yml stays
+# anonymous on purpose: it is the user's path.
+env:
+  GITHUB_TOKEN: ${{ github.token }}
 
 jobs:
   # The gate was written FOR this repository on 2026-08-27, after 549 lines of
@@ -42,8 +53,8 @@ jobs:
     needs: core-on-index
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4 (v4.4.0)
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5 (v5.6.0)
         with:
           python-version: "3.12"
       - name: install the pinned core, which carries the gate
@@ -71,8 +82,8 @@ jobs:
     needs: core-on-index
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4 (v4.4.0)
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5 (v5.6.0)
         with:
           python-version: "3.12"
       - name: install the pinned core, which carries the gate
@@ -97,8 +108,8 @@ jobs:
     needs: core-on-index
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4 (v4.4.0)
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5 (v5.6.0)
         with:
           python-version: "3.12"
       - name: install the pinned core, which carries the gate
@@ -124,8 +135,8 @@ jobs:
     needs: core-on-index
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4 (v4.4.0)
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5 (v5.6.0)
         with:
           python-version: "3.12"
       - name: install the pinned core, which carries the gate
@@ -149,11 +160,22 @@ jobs:
   core-on-index:
     uses: ./.github/workflows/core-on-index.yml
 
+  # Every commit and tag this change makes public must carry a GitHub noreply
+  # email (author, committer, tagger). The judge lives in oss-invisible/core and
+  # is read from its main, never from this branch.
+  noreply-identity:
+    uses: oss-invisible/core/.github/workflows/noreply-identity.yml@1baf9479b288a2563010945ca9233c8b1db91202 # core main, the last change of noreply-identity.yml
+
   unit:
     name: pytest (${{ matrix.os }}, py${{ matrix.python }})
     needs: core-on-index
     if: needs.core-on-index.outputs.available == 'true'
     runs-on: ${{ matrix.os }}
+    # TEMP and TMP on D:\a\_temp (the runner's temp folder): the Firefox profiles land in TEMP and on C: they saturate the disk (queue up to 144,
+    # latencies up to 4 s, parent main thread still 40-60 s). On the job, not in a step: `runner.temp` is not readable in a job's `env`.
+    env:
+      TEMP: ${{ startsWith(matrix.os, 'windows') && 'D:\a\_temp' || '/tmp' }}
+      TMP: ${{ startsWith(matrix.os, 'windows') && 'D:\a\_temp' || '/tmp' }}
     strategy:
       fail-fast: false
       matrix:
@@ -162,21 +184,27 @@ jobs:
         # untested until 2026-08-01, and the user who opened issue #51 was on
         # 3.14. test_marker_vocabulary.py compares this list to the floor.
         python: ["3.11", "3.12", "3.13", "3.14"]
-        # Windows runners are the scarce, 2x-cost, slow-to-schedule ones, and a
-        # burst of pushes queues them for a long time. Run the FULL Python range
-        # on ubuntu (cheap, fast) and cover Windows on 3.12 only - this is a
-        # pure-Python package, the OS-specific surface is tiny. The python LIST
-        # above stays complete so test_marker_vocabulary still sees every version.
+        # The FULL Python range on ubuntu; Windows on the two ends of the range,
+        # 3.11 and 3.14 (Federico, 12/11: every test on Linux AND Windows; the
+        # ends are where a version-specific difference shows first). The runners
+        # are free for this public repository; the account runs 20 jobs at once.
+        # The python LIST above stays complete so test_marker_vocabulary still
+        # sees every version.
         exclude:
-          - { os: windows-latest, python: "3.11" }
+          - { os: windows-latest, python: "3.12" }
           - { os: windows-latest, python: "3.13" }
-          - { os: windows-latest, python: "3.14" }
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4 (v4.4.0)
+
+      # main, for the tests that compare a list of this change with the list of main (tests/test_the_e2e_tests_do_not_wait_on_clocks.py: the debt of
+      # the e2e tests only shrinks). The checkout is one commit deep; without this the comparison has nothing to read and the test says so.
+      - name: main, to compare the lists that may only shrink
+        shell: bash
+        run: git fetch --no-tags --depth=1 origin main:refs/remotes/origin/main
 
       - name: Set up Python ${{ matrix.python }}
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5 (v5.6.0)
         with:
           python-version: ${{ matrix.python }}
           cache: pip
@@ -192,10 +220,10 @@ jobs:
         # three repos that existed then made the assertion (two now, since
         # invisible_firefox was deleted on 2026-08-18), but only the core's CI
         # had this step, so both consumers went red on it. Do here what a
-        # developer does once. It also means install_hooks.py is exercised on
+        # developer does once. It also means `python -m invisible_core.hooks install` is exercised on
         # every runner instead of only on the one machine that ever ran it by
         # hand.
-        run: python scripts/install_hooks.py
+        run: python -m invisible_core.hooks install
 
       - name: undefined names and duplicate definitions
         # F821 (undefined name) and F811 (redefinition) only. Not a style pass:
@@ -211,11 +239,85 @@ jobs:
         run: |
           python -m ruff check --select F821,F811,F601 --no-cache --output-format concise .
 
+      # The security state is a ready directory of the repository (ci/security-state/, a result with no data, the sha256 in ci/security-state.pin.json): with
+      # STEALTHFOX_SECURITY_STATE set the core neither downloads nor generates one.
+      - name: The security state (a fixed directory of the repository)
+        shell: bash
+        run: python scripts/ci_lab_security_state.py set --pin ci/security-state.pin.json
+
+      # The GeoIP database is made by the repository (scripts/ci_lab_geoip.py: the same bytes on every run, the sha256 in ci/geoip.json), never a
+      # site and never a licensed file: without STEALTHFOX_GEOIP_MMDB the core asks GitHub which database is the latest on every call
+      # (run 43211837926). The variable reaches every later step of the job.
+      - name: The GeoIP database (made by the repository, same bytes every run)
+        shell: bash
+        run: python scripts/ci_lab_geoip.py build
+
+      # The regression checker of the core's main (rule ci-14), on every leg: the tests of this repository run it on registries they write
+      # (tests/test_the_regression_registry_is_checked_in_the_pr_round.py reads its path from INVISIBLE_CORE_MAIN_CHECKER and fails when it is absent), and the
+      # step "Check the regression registry" below runs it on ci/regressions.json. Sparse: the checker and its sibling, nothing else. It is moved out of the
+      # workspace (the lint above and the tests walk the workspace; the core's files are not this repository's).
+      - name: The core's main (the regression checker)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4 (v4.4.0)
+        with:
+          repository: oss-invisible/core
+          ref: main
+          path: .core-main
+          sparse-checkout: |
+            scripts/ci_regressions.py
+            scripts/ci_skips.py
+          sparse-checkout-cone-mode: false
+
+      - name: The regression checker of the core's main (a core main without it is red)
+        shell: bash
+        run: |
+          if [ ! -f .core-main/scripts/ci_regressions.py ] || [ ! -f .core-main/scripts/ci_skips.py ]; then
+            echo "FAIL the core's main has no scripts/ci_regressions.py or scripts/ci_skips.py. Fix: merge the core's change that adds the regression checker first; this check is never skipped. Rule: ci-14 regression registry"
+            exit 1
+          fi
+          mkdir -p "$RUNNER_TEMP/core-main"
+          cp .core-main/scripts/ci_regressions.py .core-main/scripts/ci_skips.py "$RUNNER_TEMP/core-main/"
+          rm -rf .core-main
+          echo "INVISIBLE_CORE_MAIN_CHECKER=$RUNNER_TEMP/core-main/ci_regressions.py" >> "$GITHUB_ENV"
+
       - name: Run pytest
+        if: matrix.python != '3.11'
         shell: bash
         run: |
           set -o pipefail   # or tee would swallow pytest's exit code
           pytest tests/ -v --tb=short -rs | tee tests-report.txt
+
+      # The legs of Python 3.11 (the version the engine series' gate runs, on both of its systems) run the suite the way that gate does: the files and the
+      # marker of the row wrapper.unit.all.<os> of ci/required-suites.json (printed by scripts/ci_verdict.py args), one junit, and the judge below reads
+      # it. Until 2026-11-24 this workflow ran `pytest tests/` with a floor of 380 and nothing judged the exact counts the gate holds: PR #590 added a test
+      # without raising min_tests, this workflow was green, and the gate went red on main's next series run ("the suite is exact").
+      # No test runs twice: the row leaves out the files of the environment (a clone with its hooks armed, one with origin/main, the package index, ...: named,
+      # each with its reason, in tests/test_the_unit_suite_is_accounted_for.py), so a second pytest, with --ignore for every file of the row, runs those
+      # and any file that is in no row: together the two runs are what `pytest tests/` ran.
+      - name: Run pytest (the selection of the gate, then the files outside the row)
+        if: matrix.python == '3.11'
+        shell: bash
+        env:
+          SUITE_OS: ${{ startsWith(matrix.os, 'windows') && 'windows' || 'linux' }}
+        run: |
+          unset PYTEST_ADDOPTS
+          python scripts/ci_verdict.py args --required ci/required-suites.json --suite "wrapper.unit.all.$SUITE_OS" --os "$SUITE_OS" --with-marker | tr -d '\r' > "$RUNNER_TEMP/unit_args.txt"
+          mapfile -t ARGS < "$RUNNER_TEMP/unit_args.txt"
+          IGNORE=()
+          for a in "${ARGS[@]}"; do
+            case "$a" in tests/*::*) ;; tests/*) IGNORE+=("--ignore=$a") ;; esac
+          done
+          rc=0
+          python -m pytest "${ARGS[@]}" -o addopts='' -o junit_family=xunit2 -q --tb=short -p no:cacheprovider -p no:rerunfailures -rs --junitxml="$RUNNER_TEMP/unit-junit.xml" || rc=$?
+          python -m pytest tests/ "${IGNORE[@]}" -v --tb=short -rs || rc=$?
+          exit $rc
+
+      # The leg ran with the pinned database, and the core never went past it to GitHub (tests/geoip_used.py wrote what it did).
+      - name: The leg ran with the pinned GeoIP database
+        if: always()
+        shell: bash
+        run: |
+          python scripts/ci_lab_geoip.py evidence --out "$(dirname "$GEOIP_USED_OUT")/geoip-evidence.json" > /dev/null
+          python scripts/ci_lab_geoip.py verify --evidence "$(dirname "$GEOIP_USED_OUT")/geoip-evidence.json" --used "$GEOIP_USED_OUT"
 
       # This repo has the largest suite of the three and was the only one with
       # no floor. pytest's exit code cannot distinguish "everything passed"
@@ -223,6 +325,7 @@ jobs:
       # already filters on two markers - one more, or a typo in one, silently
       # turns 726 tests into 0 and reports success.
       - name: Refuse a run in which the suite deselected itself
+        if: matrix.python != '3.11'
         shell: bash
         run: |
           python - <<'PY'
@@ -248,6 +351,49 @@ jobs:
               sys.exit(1)
           print(f"{passed} tests ran")
           PY
+
+      # The judge of the engine series' gate on the junit of the step above: the exact count of the row (not one test more, not one less), no skip, every
+      # file of the row passed, and the list only grows against main. The judge and the list it compares with are read from main, never from the branch under
+      # judgment (a branch that edits its own judge or its own list cannot pass itself): a PR that adds a test and does not add its fragment is red here.
+      # The suite launches no browser, so --binary names the interpreter that ran it (the judge wants a file to hash; nothing reads that hash: no --out).
+      - name: Judge the suite wrapper.unit.all (the exact count, with the judge and the list of main)
+        if: always() && matrix.python == '3.11'
+        shell: bash
+        env:
+          SUITE_OS: ${{ startsWith(matrix.os, 'windows') && 'windows' || 'linux' }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/main"
+          git show origin/main:scripts/ci_verdict.py > "$RUNNER_TEMP/main/ci_verdict.py"
+          git show origin/main:ci/required-suites.json > "$RUNNER_TEMP/main/required-suites.json"
+          if git cat-file -e origin/main:ci/retired-tests.json; then git show origin/main:ci/retired-tests.json > "$RUNNER_TEMP/main/retired-tests.json"; fi
+          # The floor of a row is the list plus the fragments of the folder next to it, so main's folder goes next to main's list. While main has no
+          # folder nothing is copied: the judge of main does not know it yet (and once it does, a list with no folder is red there).
+          if git cat-file -e origin/main:ci/required-suites.d; then
+            mkdir -p "$RUNNER_TEMP/main-fragments"
+            # tar is given no path: on Windows RUNNER_TEMP is D:\a\_temp, which tar cannot open as its -C directory, with or without --force-local
+            # (wrapper #645's and #646's rounds: "Cannot open"); bash's cd takes it, and tar extracts the archive from its stdin where it stands.
+            git archive origin/main ci/required-suites.d | (cd "$RUNNER_TEMP/main-fragments" && tar -x)
+            mv "$RUNNER_TEMP/main-fragments/ci/required-suites.d" "$RUNNER_TEMP/main/required-suites.d"
+          fi
+          python "$RUNNER_TEMP/main/ci_verdict.py" judge --required ci/required-suites.json --suite "wrapper.unit.all.$SUITE_OS" --os "$SUITE_OS" --junit "$RUNNER_TEMP/unit-junit.xml" --binary "$(python -c 'import sys; print(sys.executable)')" --main-required "$RUNNER_TEMP/main/required-suites.json"
+
+      # RULE ci-14: every defect that was seen once is closed by a test that failed on the old code, and that test is on a list nobody can shorten
+      # (ci/regressions.json). The checker is the core's, read from the core's main (the step above that names it) and never from this branch (a branch
+      # that edits its own judge passes itself); the registry of main is read from origin/main (fetched above), so the list only grows. The check does not
+      # depend on the system, so it runs on the Linux leg of Python 3.11 only. A core main without the checker made the step above FAIL: a check that does
+      # not run is red.
+      - name: Check the regression registry
+        if: always() && matrix.python == '3.11' && startsWith(matrix.os, 'ubuntu')
+        shell: bash
+        run: |
+          main_args=()
+          if git cat-file -e origin/main:ci/regressions.json 2>/dev/null; then
+            git show origin/main:ci/regressions.json > "$RUNNER_TEMP/main-regressions.json"
+            main_args=(--main-registry "$RUNNER_TEMP/main-regressions.json")
+          else
+            echo "ci/regressions.json is not on main yet: the registry is checked without the comparison with main"
+          fi
+          python "$INVISIBLE_CORE_MAIN_CHECKER" check --registry ci/regressions.json "${main_args[@]}" --root . --suites ci/required-suites.json
 
   # ONE SINGLE CONTEXT FOR BRANCH PROTECTION. Measured 2026-08-13: this
   # repo's protection required `pytest (windows-latest, py3.11)`, which the
@@ -283,8 +429,8 @@ jobs:
     if: needs.core-on-index.outputs.available == 'true'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4 (v4.4.0)
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5 (v5.6.0)
         with:
           python-version: "3.12"
           cache: pip
@@ -317,7 +463,7 @@ jobs:
   # exits 1 without saying which of five inputs went red is a gate somebody has
   # to open five tabs to read.
   gate:
-    needs: [core-on-index, unit, docs-api, english, claims, version, way-in, install-job]
+    needs: [core-on-index, unit, docs-api, english, claims, version, way-in, install-job, noreply-identity]
     if: always()
     runs-on: ubuntu-latest
     steps:
@@ -331,6 +477,7 @@ jobs:
           echo "way-in:        ${{ needs.way-in.result }}"
           echo "version:       ${{ needs.version.result }}"
           echo "install-job:   ${{ needs.install-job.result }}"
+          echo "noreply-identity: ${{ needs.noreply-identity.result }}"
           case "${{ needs.unit.result }}" in
             failure|cancelled) echo "the suite did not pass"; exit 1 ;;
           esac
@@ -355,6 +502,11 @@ jobs:
           case "${{ needs.install-job.result }}" in
             failure|cancelled) echo "the user-install job would not run on a release, or leaks"; exit 1 ;;
           esac
+          # Unlike the checks above this one must be `success`: it runs on every
+          # event this workflow has, so a skip would mean the check never ran.
+          if [ "${{ needs.noreply-identity.result }}" != "success" ]; then
+            echo "a commit or tag of this change has an email that is not a GitHub noreply address"; exit 1
+          fi
           echo "ok"
 
   # Measured 2026-09-04: 0.10.0 was on the index while main sat on 0.10.0 with
@@ -374,12 +526,12 @@ jobs:
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4 (v4.4.0)
         with:
           # The gate diffs the tree against the tag of the published
           # version; a shallow clone has no tags and cannot tell.
           fetch-depth: 0
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5 (v5.6.0)
         with:
           python-version: "3.12"
       - name: the version this change proposes is still free

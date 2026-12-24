@@ -229,7 +229,7 @@ above, then compare the result against a stock browser on the same machine.
 
 - This project's own sessions, enumerating `window` and `document` on a live
   Playwright-driven Firefox rather than trusting a description of one.
-- The public detection suites (CreepJS, BotD, sannysoft, FingerprintJS, BrowserLeaks),
+- The public detection suites (a consistency checker, BotD, a basic bot-test page, an open-source fingerprinting library, a raw-value inspector),
   each read from its own source for what it collects from the document.
 - The Playwright, [WebDriver BiDi](https://www.w3.org/TR/webdriver-bidi/), and Juggler
   protocol behaviour for where driver state lives relative to the page.
@@ -240,6 +240,6 @@ and [how to test whether your browser is detected](how-to-test-bot-detection.md)
 
 ---
 
-*Written while maintaining [invisible_playwright](https://github.com/feder-cr/invisible_playwright),
+*Written while maintaining [invisible_playwright](https://github.com/oss-invisible/playwright),
 a Firefox patched at the C++ level driven by stock Playwright. The DOM check above is one
 I run against a real session before repeating any claim about what a page can see.*

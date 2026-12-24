@@ -202,8 +202,8 @@ and JA4. If they are not byte-identical, that gap is what a detector sees.
   offered one cipher suite more than the stock Firefox of the same version, moving the
   JA4 to a value no shipping Firefox produces, closed by restoring exact cipher parity
   with current upstream.
-- Public JA3 and JA4 fingerprinting pages such as [BrowserLeaks' TLS fingerprint
-  test](https://browserleaks.com/tls), retrieved 2026-08-28, read by driving both this
+- Public JA3 and JA4 fingerprinting pages such as a raw-value inspector's TLS fingerprint
+  test, retrieved 2026-08-28, read by driving both this
   build and a stock Firefox to them on the same machine and comparing the parsed
   ClientHello field by field.
 
@@ -213,7 +213,7 @@ and JA4. If they are not byte-identical, that gap is what a detector sees.
 
 ---
 
-*Written while maintaining [invisible_playwright](https://github.com/feder-cr/invisible_playwright),
+*Written while maintaining [invisible_playwright](https://github.com/oss-invisible/playwright),
 a Firefox patched at the C++ level driven by stock Playwright. The cipher-parity block
 above cost us real page loads before we found it, and the fix was making the engine
 match, not editing a header.*

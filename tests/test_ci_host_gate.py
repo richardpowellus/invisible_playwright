@@ -54,14 +54,14 @@ def broken(**override):
     return {inv.name for inv, state, message in gate.check_invariants(gate.visit_states(retail_states(**override)))}
 
 
-def write(tmp_path, items_by_leg_seed, retail):
+def write(tmp_path, items_by_leg_seed, retail, legs=None):
     dumps = tmp_path / "dumps"
     ref = tmp_path / "ref"
     dumps.mkdir(parents=True)
     ref.mkdir(parents=True)
     for dpr in gate.DPRS:
         (ref / ("dpr%s.json" % dpr)).write_text(json.dumps({"items": retail}), encoding="utf-8")
-        for leg in LEGS:
+        for leg in legs or LEGS:
             for seed in gate.SEEDS:
                 items = dict(retail_states(), **items_by_leg_seed(leg, seed))
                 (dumps / ("%s_dpr%s_seed%d.json" % (leg, dpr, seed))).write_text(json.dumps(
@@ -70,8 +70,8 @@ def write(tmp_path, items_by_leg_seed, retail):
     return dumps, ref
 
 
-def run(tmp_path, items, retail, exceptions=None, notes=None):
-    dumps, ref = write(tmp_path, items, retail)
+def run(tmp_path, items, retail, exceptions=None, notes=None, legs=None):
+    dumps, ref = write(tmp_path, items, retail, legs)
     return gate.compare(dumps, ref, exceptions or {}, notes)
 
 
@@ -89,6 +89,24 @@ def test_an_identity_value_needs_only_host_independence(tmp_path):
     # the screen width changes with the seed; retail has its own, and that is fine
     items = lambda leg, seed: {"surface.screen.width": 1000 + seed}
     assert run(tmp_path, items, {"surface.screen.width": 2560}) == []
+
+
+REFERENCE_MACHINE = {"reference_machine": [{"keys": ["surface.window.mozInnerScreenX"], "why": "where the reference's window sat"}]}
+
+
+def test_a_reference_machine_value_may_differ_from_retail(tmp_path):
+    # the same on every seed and host, and not retail's: the reference run's own window
+    items = lambda leg, seed: {"surface.window.mozInnerScreenX": 0}
+    assert run(tmp_path, items, {"surface.window.mozInnerScreenX": 16}, REFERENCE_MACHINE) == []
+    # the same value with the entry gone is a retail difference
+    failures = run(tmp_path / "without", items, {"surface.window.mozInnerScreenX": 16}, {})
+    assert any(f.startswith("retail surface.window.mozInnerScreenX") for f in failures)
+
+
+def test_a_reference_machine_value_is_still_held_to_host_independence(tmp_path):
+    items = lambda leg, seed: {"surface.window.mozInnerScreenX": 8 if leg.startswith("linux") else 0}
+    failures = run(tmp_path, items, {"surface.window.mozInnerScreenX": 16}, REFERENCE_MACHINE)
+    assert any(f.startswith("host  surface.window.mozInnerScreenX") for f in failures)
 
 
 def test_a_value_that_does_not_depend_on_the_identity_must_be_retails(tmp_path):
@@ -420,3 +438,111 @@ def test_every_page_call_the_driver_makes_exists_in_the_page():
     assert used == {"prepare", "arm", "wait", "leave", "clear", "measure"}
     for name in used:
         assert re.search(r"\b%s\b\s*[(,]" % name, api), name
+
+
+def test_the_navigation_has_the_page_s_budget_not_goto_s_default():
+    """Known-bad: page.goto without a timeout, 30 s, while the wait for the page
+    after it has 180 s; a cold Windows runner crossed the 30 s on the first visit."""
+    src = (Path(__file__).resolve().parent.parent / "scripts" / "ci_host_gate.py").read_text(encoding="utf-8")
+    call = re.search(r"page\.goto\((.*?)\)$", src, re.S | re.M).group(1)
+    assert "timeout=timeout_ms" in call, call
+
+
+
+# Two Linux machines were never compared with each other: every leg was held to
+# the Windows leg only, and a known defect (text, which Linux draws with the
+# host's FreeType) excused every Linux leg's difference from Windows, so two
+# distributions with different libraries could disagree and nothing saw it.
+
+THREE_LEGS = ["linux-x86_64", "linux-x86_64-debian12", "win-x86_64"]
+TEXT_DEFECT = {"known_defects": [{"keys": ["text.*"], "why": "phase 4"}]}
+
+
+def test_two_linux_machines_must_agree_where_a_known_defect_excuses_windows(tmp_path):
+    items = lambda leg, seed: {"text.canvas.H": {"win-x86_64": "dwrite", "linux-x86_64": "ft-ubuntu",
+                                                 "linux-x86_64-debian12": "ft-debian"}[leg]}
+    failures = run(tmp_path, items, {"text.canvas.H": "dwrite"}, TEXT_DEFECT, legs=THREE_LEGS)
+    assert failures and all("(same OS)" in f and "linux-x86_64-debian12" in f for f in failures)
+
+
+def test_two_linux_machines_that_agree_pass(tmp_path):
+    items = lambda leg, seed: {"text.canvas.H": "dwrite" if leg == "win-x86_64" else "freetype"}
+    assert run(tmp_path, items, {"text.canvas.H": "dwrite"}, TEXT_DEFECT, legs=THREE_LEGS) == []
+
+
+def test_a_known_defect_of_linux_covers_every_linux_leg_of_the_gate():
+    """A defect of the Linux GL (Mesa's raster, delta 1 from Windows) is the same on both Linux legs: an exception
+    scoped to one of them failed the gate on the other (re-gate of firefox-59 with the Debian leg, 12 failures)."""
+    linux = [leg for leg in THREE_LEGS if leg.startswith("linux-")]
+    scoped = [e for e in gate.load_exceptions()["known_defects"] if e.get("legs")]
+    assert scoped
+    for e in scoped:
+        if any(leg.startswith("linux-") for leg in e["legs"]):
+            assert sorted(leg for leg in e["legs"] if leg.startswith("linux-")) == linux, e
+
+
+# The junit of the compare step: one testcase per invariant, by the name the hook tests spell.
+
+def junit_of(tmp_path, items, retail=None, legs=None, make_dumps=True):
+    import xml.etree.ElementTree as ET
+    if make_dumps:
+        dumps, ref = write(tmp_path, items, retail or {}, legs)
+    else:
+        dumps, ref = tmp_path / "dumps", tmp_path / "ref"
+        dumps.mkdir(parents=True)
+        ref.mkdir(parents=True)
+    out = tmp_path / "gate-junit" / "host-gate.xml"
+    from unittest import mock
+    with mock.patch.object(gate, "load_exceptions", lambda: {}):  # the repository's own list is not the subject here
+        rc = gate.main(["compare", str(dumps), "--reference", str(ref), "--junit", str(out)])
+    cases = {}
+    for tc in ET.parse(out).getroot().iter("testcase"):
+        assert tc.get("classname") == "scripts.ci_host_gate"  # the judge reads it as scripts/ci_host_gate.py
+        kids = [k.tag for k in tc]
+        cases[tc.get("name")] = "failed" if "failure" in kids else "skipped" if "skipped" in kids else "passed"
+    return rc, cases
+
+
+def test_the_junit_has_one_testcase_per_invariant_with_the_name_the_hooks_spell(tmp_path):
+    rc, cases = junit_of(tmp_path, lambda leg, seed: {})
+    assert rc == 0
+    assert {"invariant:" + inv.name for inv in gate.INVARIANTS} <= set(cases)
+    assert "invariant:fullscreen_is_the_screen" in cases
+    assert set(cases.values()) == {"passed"}
+    assert gate.JUNIT_CLASSNAME.replace(".", "/") + ".py" == "scripts/ci_host_gate.py"
+
+
+def test_the_junit_fails_the_invariant_that_broke_and_only_it_and_its_check(tmp_path):
+    items = lambda leg, seed: retail_states(fullscreen=XVFB_FULLSCREEN) if leg.startswith("linux") else {}
+    rc, cases = junit_of(tmp_path, items)
+    assert rc == 1
+    failed = {n for n, s in cases.items() if s == "failed"}
+    assert {"invariant:fullscreen_is_the_screen", "invariant:fullscreen_declared"} <= failed
+    assert cases["invariant:measured"] == "passed" and cases["invariant:back_to_normal"] == "passed"
+
+
+def test_the_junit_fails_a_host_difference_and_a_retail_difference(tmp_path):
+    rc, cases = junit_of(tmp_path, lambda leg, seed: {"surface.x": leg}, {"surface.x": "win-x86_64"})
+    assert rc == 1 and cases["check:host_independence"] == "failed"
+    rc, cases = junit_of(tmp_path / "r", lambda leg, seed: {"surface.y": 1}, {"surface.y": 2})
+    assert rc == 1 and cases["check:retail_equality"] == "failed" and cases["check:host_independence"] == "passed"
+
+
+def test_the_junit_skips_what_it_could_not_look_at_never_passes_it(tmp_path):
+    rc, cases = junit_of(tmp_path, None, make_dumps=False)
+    assert rc == 1
+    assert cases["check:dumps_complete"] == "failed"
+    assert all(s == "skipped" for n, s in cases.items() if n != "check:dumps_complete")
+    assert "invariant:fullscreen_is_the_screen" in cases
+
+
+def test_the_junit_is_xunit2_with_the_counts_of_its_cases(tmp_path):
+    import xml.etree.ElementTree as ET
+    items = lambda leg, seed: retail_states(fullscreen=BUG_FULLSCREEN)
+    junit_of(tmp_path, items)
+    root = ET.parse(tmp_path / "gate-junit" / "host-gate.xml").getroot()
+    suite = root.find("testsuite")
+    cases = list(suite.iter("testcase"))
+    assert root.tag == "testsuites" and int(suite.get("tests")) == len(cases)
+    assert int(suite.get("failures")) == len([c for c in cases if c.find("failure") is not None]) == 3
+    assert all(c.find("failure").text for c in cases if c.find("failure") is not None)

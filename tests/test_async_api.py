@@ -85,7 +85,7 @@ def test_async_default_context_kwargs_match_sync():
 
 # ── parity with the sync launcher, driven rather than declared ───────────────
 
-def test_the_async_api_stamps_the_session_token_into_the_browser_env():
+def test_the_async_api_stamps_the_session_token_into_the_browser_env(declared_engine):
     """The gap that shipped a "fixed" leak to half the users.
 
     The Windows process-leak fix went into 0.4.0 and was described as fixed. It
@@ -98,13 +98,13 @@ def test_the_async_api_stamps_the_session_token_into_the_browser_env():
     Asserted on the env the browser would actually receive, because that is the
     only thing the guard can key on.
     """
-    from invisible_playwright import _reaper
+    from invisible_core import process as core_process
     from invisible_playwright.async_api import InvisiblePlaywright as Async
 
     session = Async(seed=42)
-    session._session_token = _reaper.SessionToken.mint()
+    session._session_token = core_process.SessionToken.mint()
     env = session._build_env({})
-    assert env.get(_reaper.TOKEN_VAR) == session._session_token.value, (
+    assert env.get(core_process.TOKEN_VAR) == session._session_token.value, (
         "the async API does not stamp INVPW_SESSION_TOKEN, so the reaper can "
         "never identify its browser tree")
 
@@ -124,7 +124,7 @@ def test_both_apis_declare_the_same_lifetime_machinery():
     # could only ever catch the bug that had already happened and was blind by
     # construction to the fourth feature landing on one side. Three real
     # divergences existed: the process-leak fix (sync only, shipped as fixed),
-    # INVPW_TRUE_HEADLESS (async only, a documented env var), and _build_prefs
+    # a documented env var (async only, since retired), and _build_prefs
     # (a method on one side, twenty inline lines on the other).
     #
     # Sync-only members, each with its reason. Anything not listed must exist
@@ -152,15 +152,18 @@ def test_both_apis_declare_the_same_lifetime_machinery():
         f"in both directions")
 
 
-def test_both_apis_read_the_same_environment_variables():
-    """A documented knob must not depend on which entry point was imported.
+def test_both_entry_points_refuse_the_retired_variable():
+    """The retired `INVPW_TRUE_HEADLESS` is refused the same way on both entry points.
 
-    `INVPW_TRUE_HEADLESS` was honoured in `async_api._resolve_headless` and
-    nowhere else, so the same documented variable worked or did not depending
-    on whether the caller wrote `with` or `async with`. Reading the source is
-    deliberate: the alternative is setting each variable and driving a real
-    browser, and this catches the omission where it is made.
+    It was honoured by the async class alone, so the same variable worked or
+    did not depending on whether the caller wrote `with` or `async with`. It is
+    retired now and refused at launch (the behaviour is run in
+    `test_the_retired_true_headless_variable_is_refused.py`). This test pins
+    where the refusal lives: both classes call the one function in `_session`
+    and read no environment variable themselves, so the two cannot drift again.
+    Reading the source is deliberate: it catches the omission where it is made.
     """
+    import inspect
     import pathlib
     import re
 
@@ -178,13 +181,17 @@ def test_both_apis_read_the_same_environment_variables():
     # read directly in one class was masked by the shared module also naming
     # it, and the mutation that puts INVPW_TRUE_HEADLESS back into async_api
     # alone SURVIVED. Neither class may name one at all.
+    for module, entry in ((launcher, "__enter__"), (async_api, "__aenter__")):
+        body = inspect.getsource(getattr(module.InvisiblePlaywright, entry))
+        assert "_session.refuse_retired_true_headless()" in body, (
+            f"{module.__name__}.{entry} does not refuse the retired variable")
     stray = {m.__name__.rsplit(".", 1)[-1]: sorted(env_names(m))
              for m in (launcher, async_api) if env_names(m)}
     assert not stray, (
         f"environment variables are read inside the entry-point classes: "
         f"{stray}. Every one belongs in `_session`, which is what makes it "
         f"impossible for a documented knob to work on one API and not the "
-        f"other - `INVPW_TRUE_HEADLESS` did exactly that for weeks")
+        f"other - the retired `INVPW_TRUE_HEADLESS` did exactly that for weeks")
     assert env_names(_session), "_session names no environment variable at all"
 
 
@@ -197,18 +204,18 @@ def test_the_async_teardown_reaps():
     """
     import asyncio
 
-    from invisible_playwright import _reaper
+    from invisible_core import process as core_process
     from invisible_playwright.async_api import InvisiblePlaywright as Async
 
     reaped = []
 
-    class Recording(_reaper.NullGuard):
+    class Recording(core_process.NullGuard):
         def reap(self, token, *, timeout: float = 5.0) -> int:
             reaped.append(token.value)
             return 0
 
     session = Async(seed=7)
-    session._session_token = _reaper.SessionToken.mint()
+    session._session_token = core_process.SessionToken.mint()
     session._lifetime_guard = Recording()
     expected = session._session_token.value
 
@@ -238,12 +245,12 @@ def test_a_cancelled_teardown_still_reaps_and_still_cancels():
     """
     import asyncio
 
-    from invisible_playwright import _reaper
+    from invisible_core import process as core_process
     from invisible_playwright.async_api import InvisiblePlaywright as Async
 
     reaped = []
 
-    class Recording(_reaper.NullGuard):
+    class Recording(core_process.NullGuard):
         def reap(self, token, *, timeout: float = 5.0) -> int:
             reaped.append(token.value)
             return 0
@@ -263,7 +270,7 @@ def test_a_cancelled_teardown_still_reaps_and_still_cancels():
             closed_after.append(True)
 
     session = Async(seed=7)
-    session._session_token = _reaper.SessionToken.mint()
+    session._session_token = core_process.SessionToken.mint()
     session._lifetime_guard = Recording()
     session._persistent_context = CancellingContext()
     session._browser = LaterBrowser()
@@ -287,3 +294,42 @@ def test_a_cancelled_teardown_still_reaps_and_still_cancels():
     assert raised is not None, (
         "the cancellation was swallowed: the caller would believe a cancelled "
         "task finished normally")
+
+
+def test_the_async_teardown_leaves_the_final_reap_to_the_reaper_of_the_launch():
+    """With a reaper (the core's) the last reap of `_teardown` runs after it, not at once: at once it ended the sender of the
+    shutdown pings. Without one (every test above) it is immediate."""
+    import asyncio
+
+    from invisible_core import process as core_process
+    from invisible_playwright._juggler import _reaped
+    from invisible_playwright.async_api import InvisiblePlaywright as Async
+
+    reaped = []
+
+    class Recording(core_process.NullGuard):
+        def reap(self, token, *, timeout: float = 5.0) -> int:
+            reaped.append(token.value)
+            return 0
+
+    class Reaper:
+        steps = []
+        finished = False
+
+        def then(self, step):
+            self.steps.append(step)
+
+    session = Async(seed=7)
+    session._session_token = core_process.SessionToken.mint()
+    session._lifetime_guard = Recording()
+    expected = session._session_token.value
+    reaper = Reaper()
+    _reaped._reapers[expected] = [reaper]
+    try:
+        asyncio.run(session._teardown())
+        assert reaped == [], "the teardown reaped at once and did not leave it to the reaper"
+        for step in reaper.steps:
+            step()
+        assert reaped == [expected]
+    finally:
+        _reaped._reapers.pop(expected, None)

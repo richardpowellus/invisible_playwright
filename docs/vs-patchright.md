@@ -99,7 +99,7 @@ unrelated to anything a driver fork patches.
 
 ## How to actually choose
 
-- **Need Firefox specifically?** This project or Camoufox; Patchright does not run on
+- **Need Firefox specifically?** This project or another patched Firefox; Patchright does not run on
   either engine.
 - **Committed to Chromium, and the tells you are chasing are CDP-specific?** Patchright
   fixes exactly that category, and does it without a browser fork to maintain.
@@ -166,6 +166,6 @@ project that independently converged on close to the same `Runtime.enable` fix.
 
 ---
 
-*From the notes of [invisible_playwright](https://github.com/feder-cr/invisible_playwright),
+*From the notes of [invisible_playwright](https://github.com/oss-invisible/playwright),
 a Firefox patched at the C++ level. Patchright solves a real problem on Chromium that this
 project does not have on Firefox, and does not try to solve a problem it never claimed to.*

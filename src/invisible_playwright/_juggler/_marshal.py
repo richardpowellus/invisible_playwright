@@ -15,6 +15,7 @@ there has to move.
 from __future__ import annotations
 
 import json
+import math
 import re
 from typing import Any, Dict, List, Optional
 
@@ -84,7 +85,12 @@ def _as_script(expression: str) -> str:
 
 
 def _deserialize(value: Any) -> Any:
-    """The tagged union Playwright sends for an ARGUMENT, back to a value."""
+    """The tagged union Playwright sends for an ARGUMENT, back to a plain value.
+
+    ⛔ ONLY FOR THE CONSUMERS THAT CARRY THEIR VALUE AS JSON (an event's init, an expected value): the argument of the caller's code is
+    `_arguments.Argument`, which keeps what this cannot (a handle, a date, `undefined`, a reference). `undefined` is `None` here because a
+    JSON value has no `undefined`; `-0` is `-0.0`, which JSON does carry (it was `None` until the Python client's `0.0` came through here).
+    """
     if not isinstance(value, dict):
         return value
     if "value" in value and "handles" in value:
@@ -95,7 +101,7 @@ def _deserialize(value: Any) -> Any:
             return convert(value[tag])
     if "v" in value:
         return {"null": None, "undefined": None, "NaN": float("nan"),
-                "Infinity": float("inf"),
+                "Infinity": float("inf"), "-0": -0.0,
                 "-Infinity": float("-inf")}.get(value["v"])
     if "a" in value:
         return [_deserialize(x) for x in value["a"]]
@@ -135,6 +141,15 @@ def _serialize(value: Any, counter: Optional[Dict] = None) -> Any:
         return {"v": "null"}
     if isinstance(value, bool):
         return {"b": value}
+    if isinstance(value, float):
+        # NaN, the infinities and -0 are not JSON numbers: Playwright sends them as a tag
+        # (`{"v": "NaN"}`), and a bare `{"n": nan}` is refused by a strict wire.
+        if math.isnan(value):
+            return {"v": "NaN"}
+        if math.isinf(value):
+            return {"v": "Infinity" if value > 0 else "-Infinity"}
+        if value == 0.0 and math.copysign(1.0, value) < 0:
+            return {"v": "-0"}
     if isinstance(value, (int, float)):
         return {"n": value}
     if isinstance(value, str):
@@ -179,7 +194,8 @@ def _headers_array(raw) -> List[Dict[str, str]]:
 #: Juggler's `cause` and `internalCause` are `nsIContentPolicy` constant names
 #: (`causeTypeToString` in NetworkObserver.js), so they arrive as
 #: `TYPE_XMLHTTPREQUEST`, never `xmlhttprequest`. This is the table the
-#: Playwright driver's ffNetworkManager uses for the same event.
+#: Playwright driver's ffNetworkManager uses for the same event (the pinned driver's table is read by
+#: tests/test_resource_types_match_the_pinned_driver.py: a beacon is `beacon`, a CSP report `cspreport`).
 _CAUSE_TO_RESOURCE_TYPE = {
     "TYPE_INVALID": "other", "TYPE_OTHER": "other",
     "TYPE_SCRIPT": "script", "TYPE_IMAGE": "image",
@@ -188,8 +204,8 @@ _CAUSE_TO_RESOURCE_TYPE = {
     "TYPE_REFRESH": "document", "TYPE_XBL": "other", "TYPE_PING": "other",
     "TYPE_XMLHTTPREQUEST": "xhr", "TYPE_OBJECT_SUBREQUEST": "other",
     "TYPE_DTD": "other", "TYPE_FONT": "font", "TYPE_MEDIA": "media",
-    "TYPE_WEBSOCKET": "websocket", "TYPE_CSP_REPORT": "other",
-    "TYPE_XSLT": "other", "TYPE_BEACON": "other", "TYPE_FETCH": "fetch",
+    "TYPE_WEBSOCKET": "websocket", "TYPE_CSP_REPORT": "cspreport",
+    "TYPE_XSLT": "other", "TYPE_BEACON": "beacon", "TYPE_FETCH": "fetch",
     "TYPE_IMAGESET": "image", "TYPE_WEB_MANIFEST": "manifest",
 }
 _INTERNAL_CAUSE_TO_RESOURCE_TYPE = {

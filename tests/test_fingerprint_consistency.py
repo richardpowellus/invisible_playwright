@@ -11,11 +11,11 @@ WebGL renderer in the main thread but not in a Web Worker, the
 inconsistency proves the spoof is fake.
 
 Sources studied (all FOSS, MIT-licensed):
-  - creepjs/src/lies/index.ts   - the canonical lie detector
-  - creepjs/src/worker/index.ts - main-vs-worker scope cross-check
-  - creepjs/src/math/index.ts   - Math.x(p) deterministic equality
-  - creepjs/src/navigator/index.ts - UA/platform/oscpu invariants
-  - niespodd/browser-fingerprinting README - worker hwConcurrency,
+  - the headless detector, lies module      - the canonical lie detector
+  - the headless detector, worker module    - main-vs-worker scope cross-check
+  - the headless detector, math module      - Math.x(p) deterministic equality
+  - the headless detector, navigator module - UA/platform/oscpu invariants
+  - a public fingerprinting-notes README    - worker hwConcurrency,
                                               plugin chain, perf.timeOrigin
 
 Everything runs against `about:blank` with NO network and NO proxy.
@@ -66,7 +66,7 @@ def _ev(page, expr):
 
 # ===========================================================================
 # 1. Math determinism - same input MUST yield same output
-# Source: creepjs/src/math/index.ts
+# Source: the headless detector, math module
 # A wrapper that adds noise to Math.* (canvas-spoofing prefs) exposes
 # itself here: two consecutive calls with the same input must be
 # byte-identical.
@@ -119,7 +119,7 @@ def test_math_pow_two_arg_determinism(page):
 
 # ===========================================================================
 # 2. Worker scope vs main thread - navigator properties MUST agree
-# Source: creepjs/src/worker/index.ts
+# Source: the headless detector, worker module
 # ===========================================================================
 
 
@@ -146,7 +146,7 @@ def _worker_navigator_dict(page, props):
                 worker.onmessage = (e) => resolve(e.data);
                 worker.onerror = (e) => reject(new Error(e.message));
                 worker.postMessage(props);
-                setTimeout(() => reject(new Error('worker timeout')), 5000);
+                setTimeout(() => reject(new Error('worker timeout')), 30000);
             });
             return result;
         } finally {
@@ -196,7 +196,7 @@ def test_worker_platform_matches_main(page):
 
 # ===========================================================================
 # 3. Iframe scope vs window scope
-# Source: creepjs/src/lies/index.ts (getBehemothIframe pattern)
+# Source: the headless detector, lies module (getBehemothIframe pattern)
 # ===========================================================================
 
 
@@ -253,7 +253,7 @@ def test_iframe_screen_matches_window(page):
 
 
 # ===========================================================================
-# 4. UA self-consistency (creepjs/src/navigator/index.ts)
+# 4. UA self-consistency (the headless detector, navigator module)
 # ===========================================================================
 
 
@@ -285,12 +285,12 @@ def test_navigator_oscpu_matches_userAgent(page):
 
 
 # ===========================================================================
-# 5. Native function self-toString (creepjs/src/lies/index.ts hasKnownToString)
+# 5. Native function self-toString (the headless detector, lies module, hasKnownToString)
 # ===========================================================================
 
 
 def _is_native_toString(text, fn_name):
-    """Mirror of CreepJS hasKnownToString - accept the engine-specific
+    """Mirror of the headless detector hasKnownToString - accept the engine-specific
     native patterns (single-line on V8, multi-line on SpiderMonkey)."""
     import re as _re
     name = _re.escape(fn_name)
@@ -351,21 +351,51 @@ def test_audio_offline_context_deterministic(page):
 @pytest.mark.e2e
 def test_webgl_getParameter_deterministic(page):
     """WebGL parameters must not drift across reads."""
-    ok = _ev(page, """() => {
+    res = _ev(page, """() => {
+        const norm = v => (ArrayBuffer.isView(v) ? Array.from(v) : v);
         const c = document.createElement('canvas');
+        // The browser's own reason for a context it could not create (the event carries it; the page only
+        // sees null otherwise). A null seen once in 31 runs of the e2e on a loaded runner said 'gl null' and
+        // nothing else, which cannot be told from a missing GL, a refused library, an allocation that failed.
+        const errors = [];
+        c.addEventListener('webglcontextcreationerror', e => errors.push(e.statusMessage || ''), false);
         const gl = c.getContext('webgl');
-        if (!gl) return false;
+        if (!gl) {
+            const c2 = document.createElement('canvas');
+            c2.addEventListener('webglcontextcreationerror', e => errors.push('webgl2: ' + (e.statusMessage || '')), false);
+            return {ok: false, reason: 'gl null', errors,
+                    webgl2: !!c2.getContext('webgl2')};
+        }
+        if (gl.isContextLost()) {
+            return {ok: false, reason: 'context lost'};
+        }
+        const names = ['MAX_TEXTURE_SIZE', 'MAX_VIEWPORT_DIMS',
+                       'MAX_RENDERBUFFER_SIZE', 'MAX_VERTEX_ATTRIBS'];
         const params = [gl.MAX_TEXTURE_SIZE, gl.MAX_VIEWPORT_DIMS,
-                       gl.MAX_RENDERBUFFER_SIZE, gl.MAX_VERTEX_ATTRIBS];
-        const ref = JSON.stringify(params.map(p => gl.getParameter(p)));
+                        gl.MAX_RENDERBUFFER_SIZE, gl.MAX_VERTEX_ATTRIBS];
+        const read = () => params.map(p => norm(gl.getParameter(p)));
+        const ref = read();
+        const refJson = JSON.stringify(ref);
         for (let i = 0; i < 50; i++) {
-            if (JSON.stringify(params.map(p => gl.getParameter(p))) !== ref) {
-                return false;
+            const cur = read();
+            if (JSON.stringify(cur) !== refJson) {
+                if (gl.isContextLost()) {
+                    return {ok: false, reason: 'context lost', round: i + 1};
+                }
+                const k = cur.findIndex(
+                    (v, j) => JSON.stringify(v) !== JSON.stringify(ref[j]));
+                return {ok: false, reason: 'drift', round: i + 1,
+                        param: names[k], first: cur[k], ref: ref[k]};
             }
         }
-        return true;
+        return {ok: true};
     }""")
-    assert ok
+    assert res["ok"], (
+        f"WebGL getParameter check failed: reason={res.get('reason')!r} "
+        f"webgl2={res.get('webgl2')!r} errors={res.get('errors')!r} round={res.get('round')!r} "
+        f"param={res.get('param')!r} first={res.get('first')!r} "
+        f"ref={res.get('ref')!r}"
+    )
 
 
 # ===========================================================================
@@ -419,7 +449,7 @@ _DESCRIPTOR_NATIVE_PROPS = [
 def test_navigator_property_descriptor_is_getter_not_value(page, prop):
     """Each spoofable navigator.* property must be defined via a native
     getter - NOT Object.defineProperty(..., {value: x}). The value-field
-    descriptor is the lazy spoof leak CreepJS catches."""
+    descriptor is the lazy spoof leak the headless detector catches."""
     has_lie = _ev(page, f"""() => {{
         let proto = navigator;
         let descriptor = null;

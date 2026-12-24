@@ -7,6 +7,12 @@ import pytest
 from invisible_playwright import cli
 
 
+@pytest.fixture(autouse=True)
+def _fetch_does_not_download_the_security_state(monkeypatch):
+    """`fetch` also looks for a newer security state (`update_security_state`), which reaches Mozilla and runs the engine: a test that is not about it does not."""
+    monkeypatch.setattr("invisible_playwright.cli.update_security_state", lambda *a, **k: (None, False))
+
+
 @pytest.mark.unit
 def test_version_subcommand():
     r = subprocess.run(
@@ -96,6 +102,48 @@ def test_fetch_prints_the_path_as_its_last_line(tmp_path, monkeypatch, capsys):
     out = capsys.readouterr().out
     assert rc == 0
     assert out.strip().splitlines()[-1] == str(fake)
+
+
+@pytest.mark.unit
+def test_fetch_looks_for_a_newer_security_state_after_the_engine_and_for_that_engine(tmp_path, monkeypatch, capsys):
+    """The known-bad is a `fetch` that still calls the removed `update_intermediates` (or none at all): a user who runs `fetch` asking for what is current keeps a stale
+    state, or the engine is never asked to generate one. The engine is made present, then `update_security_state` is called with THAT engine (and
+    `update_intermediates` is not), in that order, and the path of the engine is still the last line."""
+    fake = tmp_path / "firefox.exe"
+    fake.write_text("x")
+    calls = []
+    monkeypatch.setattr("invisible_playwright.cli.ensure_binary", lambda: calls.append("engine") or fake)
+    monkeypatch.setattr("invisible_playwright.cli.update_security_state", lambda *a, **k: calls.append(("update", a, k)) or (None, False))
+    monkeypatch.setattr("invisible_core.update_security_state", lambda *a, **k: calls.append(("core", a, k)) or (None, False))
+    monkeypatch.setattr("invisible_core.update_intermediates", lambda *a, **k: calls.append("intermediates"), raising=False)
+    monkeypatch.setattr("invisible_playwright.cli.update_intermediates", lambda *a, **k: calls.append("intermediates"), raising=False)
+    monkeypatch.setattr("invisible_core.download.iter_cached_engines", lambda: [])
+
+    rc = cli.main(["fetch"])
+
+    assert rc == 0
+    assert calls == ["engine", ("update", (), {"engine": fake})]
+    assert capsys.readouterr().out.strip().splitlines()[-1] == str(fake)
+
+
+@pytest.mark.unit
+def test_a_failing_security_state_is_a_warning_and_changes_neither_the_exit_nor_the_last_line(tmp_path, monkeypatch, capsys):
+    fake = tmp_path / "firefox.exe"
+    fake.write_text("x")
+
+    def refuses(*a, **k):
+        raise RuntimeError("no route to host")
+
+    monkeypatch.setattr("invisible_playwright.cli.ensure_binary", lambda: fake)
+    monkeypatch.setattr("invisible_playwright.cli.update_security_state", refuses)
+    monkeypatch.setattr("invisible_core.download.iter_cached_engines", lambda: [])
+
+    rc = cli.main(["fetch"])
+
+    cap = capsys.readouterr()
+    assert rc == 0
+    assert "no route to host" in cap.err and "security state" in cap.err
+    assert cap.out.strip().splitlines()[-1] == str(fake)
 
 
 @pytest.mark.unit

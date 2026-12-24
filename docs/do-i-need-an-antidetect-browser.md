@@ -71,7 +71,7 @@ The engine layer answers those questions before any page loads, which is why
 this project patches Firefox at the C++ level instead of injecting scripts. The
 same reasoning shows up when you compare
 [a patched Firefox against a patched Chromium](firefox-vs-chromium-antidetect.md)
-or against [another Firefox-based build](vs-camoufox.md): the durable difference
+or against another Firefox-based build: the durable difference
 is always where the patch lives, not the brand on the box.
 
 ## The layers the paid product adds: proxy and identity management
@@ -227,6 +227,6 @@ cannot substitute for them.
 
 ---
 
-*Written while maintaining [invisible_playwright](https://github.com/feder-cr/invisible_playwright),
+*Written while maintaining [invisible_playwright](https://github.com/oss-invisible/playwright),
 a Firefox patched at the C++ level driven by stock Playwright. The engine layer
 is the part I can hand you; the clean IP is the part you still have to bring.*
