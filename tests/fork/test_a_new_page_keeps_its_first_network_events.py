@@ -23,6 +23,7 @@ def _page(held):
     page.session = "S1"
     page._held = list(held)
     page._held_lock = threading.Lock()
+    page._held_dropped = 0
     # `_deliver` (upstream 0.41) hands each event over under the close's lock
     # and drops it once the page is announced closed.
     page._close_lock = threading.RLock()

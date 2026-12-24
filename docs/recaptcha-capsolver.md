@@ -180,7 +180,7 @@ test runs against Google's demo page and checks Google accepts the token; it is
 skipped unless `CAPSOLVER_API_KEY` is set, and each run is a paid CapSolver task:
 
 ```bash
-CAPSOLVER_API_KEY=... pytest -m e2e tests/test_recaptcha_live_e2e.py
+CAPSOLVER_API_KEY=... pytest -m e2e tests/fork/test_recaptcha_live_e2e.py
 ```
 
 ## Related

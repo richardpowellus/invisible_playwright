@@ -180,7 +180,10 @@ pythonpath = ["src"]
 # collection in our env. Run it explicitly with --override-ini for compat
 # audits, not on every push. Also why --strict-markers above is safe: its
 # only_browser / skip_browser / only_platform markers are never collected.
-norecursedirs = ["playwright-upstream"]
+# tests/fork: the tests of the patches only this fork carries. Upstream's gates want
+# every collected test named in its own lists, which would conflict on every merge.
+# Run them by naming the folder: pytest tests tests/fork.
+norecursedirs = ["playwright-upstream", "fork"]
 
 [project.scripts]
 invisible-playwright = "invisible_playwright.cli:main"
