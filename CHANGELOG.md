@@ -7,6 +7,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ## [Unreleased]
 
 ### Fork-only
+- **`TwoCaptcha.locate_points` and `solve_turnstile_async`.** 2Captcha answers a
+  picture puzzle (Arkose, hCaptcha, sliders) with the points to click, keyed by
+  `TWOCAPTCHA_API_KEY`; CapSolver's Turnstile token is delivered to a standalone
+  widget. Both services share one task client.
 - **`solve_recaptcha(page)` gets a flow past a reCAPTCHA with CapSolver.** It finds
   the widget on the page and its frames (v2 checkbox, invisible v2, v3, Enterprise,
   scripts served from `www.recaptcha.net`, the v3 action and the `s` payload where
