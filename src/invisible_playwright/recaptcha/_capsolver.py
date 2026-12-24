@@ -1,4 +1,8 @@
-"""A blocking CapSolver client, independent of pages and browser state."""
+"""Blocking clients for paid solving services, independent of pages and browser state.
+
+`_TaskClient` is the createTask/getTaskResult protocol CapSolver and 2Captcha
+share; `CapSolver` is below and `TwoCaptcha` is in `_twocaptcha.py`.
+"""
 from __future__ import annotations
 
 import base64
@@ -12,7 +16,7 @@ import urllib.error
 import urllib.request
 from collections.abc import Callable, Mapping
 from http.client import HTTPException
-from typing import Any
+from typing import Any, ClassVar
 
 from ._types import (
     RecaptchaChallenge,
@@ -76,56 +80,230 @@ def _post_json(url: str, payload: dict[str, Any], timeout: float) -> dict[str, A
             ) from None
 
 
-class CapSolver:
-    """Solve proxyless reCAPTCHA tasks without sending the browser's user agent.
+class _TaskClient:
+    """The createTask / getTaskResult protocol, with retries and one deadline.
 
-    Cookies leave the browser only when the caller supplies ``send_cookies``.
     The deadline covers creation, retries, polling and the waits between them;
     a single HTTP read is bounded by a socket timeout taken from what is left
     of it, which stops a silent server but not one that keeps trickling bytes.
 
     A lost reply to ``createTask`` is retried (three attempts at most), and
-    CapSolver may already have accepted - and will charge for - the task whose
+    the service may already have accepted - and will charge for - the task whose
     reply was lost. Only the task whose id came back is polled.
     """
 
-    name = "capsolver"
+    name: ClassVar[str]
+    _label: ClassVar[str]
+    _key_env: ClassVar[str]
+    _default_url: ClassVar[str]
+    _min_poll: ClassVar[float]
+    _errors: ClassVar[Mapping[str, type[SolverError]]]
+    _numeric_ids: ClassVar[bool] = False
 
     def __init__(
         self, api_key: str | None = None, *,
-        base_url: str = "https://api.capsolver.com",
-        poll_interval: float = 3.0,
+        base_url: str | None = None,
+        poll_interval: float | None = None,
         transport: _Transport | None = None,
         sleep: Callable[[float], None] = time.sleep,
         clock: Callable[[], float] = time.monotonic,
-        app_id: str | None = None,
-        send_cookies: Mapping[str, str] | None = None,
     ) -> None:
-        key = os.environ.get("CAPSOLVER_API_KEY") if api_key is None else api_key
+        key = os.environ.get(self._key_env) if api_key is None else api_key
         if not key or not key.strip():
             raise SolverAuthError(
-                "Set CAPSOLVER_API_KEY or supply a non-blank api_key.",
+                f"Set {self._key_env} or supply a non-blank api_key.",
                 provider=self.name,
             )
+        poll_interval = self._min_poll if poll_interval is None else poll_interval
         if math.isnan(poll_interval):
             raise ValueError("poll_interval must not be NaN")
         self._api_key = key
-        self.base_url = base_url.rstrip("/")
-        # CapSolver: "if processing, wait 3 seconds". Faster polling only burns
-        # the 120 queries a task allows and gives up on a slow one sooner.
-        self.poll_interval = min(10.0, max(3.0, float(poll_interval)))
+        self.base_url = (base_url or self._default_url).rstrip("/")
+        # Each service names its shortest wait between polls. Faster polling only
+        # burns the queries a task allows and gives up on a slow one sooner.
+        self.poll_interval = min(10.0, max(self._min_poll, float(poll_interval)))
         self._transport = _post_json if transport is None else transport
         self._sleep = sleep
         self._clock = clock
-        self._app_id = app_id
-        self._cookies = None if send_cookies is None else dict(send_cookies)
 
     def _redact(self, value: str) -> str:
         return value.replace(self._api_key, "<redacted>")
 
     def __repr__(self) -> str:
-        return (f"CapSolver(provider={self.name!r}, "
+        return (f"{type(self).__name__}(provider={self.name!r}, "
                 f"base_url={self._redact(self.base_url)!r})")
+
+    def _create_options(self) -> dict[str, Any]:
+        return {}
+
+    def _request(self, endpoint: str, payload: dict[str, Any],
+                 timeout: float, *, private: bool = False) -> dict[str, Any]:
+        failure: SolverError | None = None
+        try:
+            response = self._transport(
+                self.base_url + endpoint, {"clientKey": self._api_key, **payload},
+                min(30.0, timeout),
+            )
+        except SolverError as error:
+            # Raise outside the handler so even __context__ cannot retain a key.
+            code = error.code if not private or error.code in self._errors else None
+            failure = type(error)(
+                self._redact(f"{self._label} request failed" if private else str(error)),
+                provider=self.name, code=self._redact(code) if code else None,
+            )
+        except (urllib.error.URLError, OSError, HTTPException):
+            failure = SolverUnavailableError(
+                f"{self._label} network request failed", provider=self.name,
+            )
+        except (json.JSONDecodeError, UnicodeError):
+            failure = SolverUnavailableError(
+                f"{self._label} returned a non-JSON response", provider=self.name,
+            )
+        except ValueError:  # after JSONDecodeError, its subclass
+            # A malformed base_url; urllib's message quotes the URL, which a
+            # caller may have built around the key.
+            failure = SolverRequestError(
+                f"{self._label} base_url is not a valid http(s) URL", provider=self.name,
+            )
+        if failure is not None:
+            raise failure from None
+        if not isinstance(response, dict):
+            raise SolverUnavailableError(
+                f"{self._label} returned a non-object response", provider=self.name,
+            )
+        if response.get("errorId", 0) != 0:
+            code = response.get("errorCode")
+            code = code if isinstance(code, str) else None
+            error_type = self._errors.get(code or "", SolverError)
+            description = response.get("errorDescription")
+            if not isinstance(description, str):
+                description = f"{self._label} returned an error"
+            if private:
+                code = code if code in self._errors else None
+                description = f"{self._label} returned an error"
+            raise error_type(
+                self._redact(f"{code}: {description}" if code else description),
+                provider=self.name, code=self._redact(code) if code else None,
+            )
+        return response
+
+    def _remaining(self, started: float, deadline: float,
+                   task_id: str | None) -> float:
+        now = self._clock()
+        if now >= deadline:
+            raise SolverTimeoutError(
+                f"{self._label} task {self._redact(task_id or '<not created>')} "
+                f"timed out after {now - started:.1f}s", provider=self.name,
+            )
+        return deadline - now
+
+    def _pause(self, delay: float, started: float, deadline: float,
+               task_id: str | None) -> None:
+        self._sleep(min(delay, self._remaining(started, deadline, task_id)))
+        self._remaining(started, deadline, task_id)
+
+    def _run_task(
+        self, task: dict[str, Any], timeout: float, *, private: bool = False,
+    ) -> tuple[dict[str, Any], str | None, float]:
+        if not 0 < timeout <= 300:
+            raise ValueError("timeout must be greater than 0 and at most 300 seconds")
+        started = self._clock()
+        deadline = started + timeout
+        payload: dict[str, Any] = {"task": task, **self._create_options()}
+
+        # Creation retries may create another paid task when the reply was lost.
+        # Bound them separately from the poll budget for that reason.
+        for attempt in range(3):
+            remaining = self._remaining(started, deadline, None)
+            try:
+                response = self._request("/createTask", payload, remaining, private=private)
+            except SolverUnavailableError:
+                self._remaining(started, deadline, None)
+                if attempt == 2:
+                    raise
+                self._pause(min(10.0, self.poll_interval * 2 ** attempt),
+                            started, deadline, None)
+            else:
+                break
+        task_id = response.get("taskId")
+        # 2Captcha numbers its tasks and wants the number back.
+        wire_id = task_id
+        if self._numeric_ids and isinstance(task_id, int) and not isinstance(task_id, bool):
+            task_id = str(task_id)
+        if task_id is not None and (not isinstance(task_id, str) or not task_id.strip()):
+            raise SolverError(f"{self._label} returned an invalid taskId", provider=self.name)
+        # A ready token is returned even when it landed on the deadline: it has
+        # been paid for, and the caller's deadline exists to stop waiting, not
+        # to discard a result already in hand.
+        if response.get("status") == "ready":
+            return response, task_id, started
+        self._remaining(started, deadline,
+                        "<redacted>" if private and task_id is not None else task_id)
+        if task_id is None:
+            raise SolverError(f"{self._label} returned no taskId", provider=self.name)
+        safe_task_id = "<redacted>" if private else task_id
+        _LOG.debug("task_id=%s status=created elapsed=%.1fs",
+                   self._redact(safe_task_id), self._clock() - started)
+
+        delay = self.poll_interval
+        for _ in range(120):
+            self._pause(delay, started, deadline, safe_task_id)
+            remaining = self._remaining(started, deadline, safe_task_id)
+            try:
+                response = self._request(
+                    "/getTaskResult", {"taskId": wire_id}, remaining, private=private,
+                )
+            except SolverUnavailableError:
+                self._remaining(started, deadline, safe_task_id)
+                delay = min(10.0, delay * 2)
+                continue
+            status = response.get("status")
+            if status not in ("idle", "processing", "ready"):
+                raise SolverError(f"{self._label} returned an invalid task status", provider=self.name)
+            _LOG.debug("task_id=%s status=%s elapsed=%.1fs",
+                       self._redact(safe_task_id), status, self._clock() - started)
+            if status == "ready":
+                return response, task_id, started
+            delay = self.poll_interval
+        raise SolverTimeoutError(
+            f"{self._label} task {self._redact(safe_task_id)} exhausted 120 result queries "
+            f"after {self._clock() - started:.1f}s", provider=self.name,
+        )
+
+    def balance(self) -> float:
+        response = self._request("/getBalance", {}, 30.0)
+        try:
+            balance = float(response["balance"])
+        except (KeyError, TypeError, ValueError):
+            balance = None
+        if balance is None or not math.isfinite(balance):
+            raise SolverError(f"{self._label} returned an invalid balance", provider=self.name) from None
+        return balance
+
+
+class CapSolver(_TaskClient):
+    """Solve proxyless reCAPTCHA, Turnstile and image tasks.
+
+    The browser's user agent is never sent. Cookies leave the browser only when
+    the caller supplies ``send_cookies``.
+    """
+
+    name = "capsolver"
+    _label = "CapSolver"
+    _key_env = "CAPSOLVER_API_KEY"
+    _default_url = "https://api.capsolver.com"
+    # "if processing, wait 3 seconds"
+    _min_poll = 3.0
+    _errors = _ERRORS
+
+    def __init__(self, api_key: str | None = None, *, app_id: str | None = None,
+                 send_cookies: Mapping[str, str] | None = None, **options: Any) -> None:
+        super().__init__(api_key, **options)
+        self._app_id = app_id
+        self._cookies = None if send_cookies is None else dict(send_cookies)
+
+    def _create_options(self) -> dict[str, Any]:
+        return {} if self._app_id is None else {"appId": self._app_id}
 
     def task_for(self, challenge: RecaptchaChallenge) -> dict[str, Any]:
         enterprise = "Enterprise" if challenge.enterprise else ""
@@ -153,72 +331,6 @@ class CapSolver:
                 for name, value in self._cookies.items()
             ]
         return task
-
-    def _request(self, endpoint: str, payload: dict[str, Any],
-                 timeout: float, *, private: bool = False) -> dict[str, Any]:
-        failure: SolverError | None = None
-        try:
-            response = self._transport(
-                self.base_url + endpoint, {"clientKey": self._api_key, **payload},
-                min(30.0, timeout),
-            )
-        except SolverError as error:
-            # Raise outside the handler so even __context__ cannot retain a key.
-            code = error.code if not private or error.code in _ERRORS else None
-            failure = type(error)(
-                self._redact("CapSolver request failed" if private else str(error)),
-                provider=self.name, code=self._redact(code) if code else None,
-            )
-        except (urllib.error.URLError, OSError, HTTPException):
-            failure = SolverUnavailableError(
-                "CapSolver network request failed", provider=self.name,
-            )
-        except (json.JSONDecodeError, UnicodeError):
-            failure = SolverUnavailableError(
-                "CapSolver returned a non-JSON response", provider=self.name,
-            )
-        except ValueError:  # after JSONDecodeError, its subclass
-            # A malformed base_url; urllib's message quotes the URL, which a
-            # caller may have built around the key.
-            failure = SolverRequestError(
-                "CapSolver base_url is not a valid http(s) URL", provider=self.name,
-            )
-        if failure is not None:
-            raise failure from None
-        if not isinstance(response, dict):
-            raise SolverUnavailableError(
-                "CapSolver returned a non-object response", provider=self.name,
-            )
-        if response.get("errorId", 0) != 0:
-            code = response.get("errorCode")
-            code = code if isinstance(code, str) else None
-            error_type = _ERRORS.get(code or "", SolverError)
-            description = response.get("errorDescription")
-            if not isinstance(description, str):
-                description = "CapSolver returned an error"
-            if private:
-                code = code if code in _ERRORS else None
-                description = "CapSolver returned an error"
-            raise error_type(
-                self._redact(f"{code}: {description}" if code else description),
-                provider=self.name, code=self._redact(code) if code else None,
-            )
-        return response
-
-    def _remaining(self, started: float, deadline: float,
-                   task_id: str | None) -> float:
-        now = self._clock()
-        if now >= deadline:
-            raise SolverTimeoutError(
-                f"CapSolver task {self._redact(task_id or '<not created>')} "
-                f"timed out after {now - started:.1f}s", provider=self.name,
-            )
-        return deadline - now
-
-    def _pause(self, delay: float, started: float, deadline: float,
-               task_id: str | None) -> None:
-        self._sleep(min(delay, self._remaining(started, deadline, task_id)))
-        self._remaining(started, deadline, task_id)
 
     def _solution(self, response: dict[str, Any], task_id: str | None,
                   started: float) -> RecaptchaSolution:
@@ -277,78 +389,21 @@ class CapSolver:
             raise SolverError("CapSolver ready result has no text", provider=self.name)
         return text.strip()
 
-    def _run_task(
-        self, task: dict[str, Any], timeout: float, *, private: bool = False,
-    ) -> tuple[dict[str, Any], str | None, float]:
-        if not 0 < timeout <= 300:
-            raise ValueError("timeout must be greater than 0 and at most 300 seconds")
-        started = self._clock()
-        deadline = started + timeout
-        payload: dict[str, Any] = {"task": task}
-        if self._app_id is not None:
-            payload["appId"] = self._app_id
-
-        # Creation retries may create another paid task when the reply was lost.
-        # Bound them separately from the poll budget for that reason.
-        for attempt in range(3):
-            remaining = self._remaining(started, deadline, None)
-            try:
-                response = self._request("/createTask", payload, remaining, private=private)
-            except SolverUnavailableError:
-                self._remaining(started, deadline, None)
-                if attempt == 2:
-                    raise
-                self._pause(min(10.0, self.poll_interval * 2 ** attempt),
-                            started, deadline, None)
-            else:
-                break
-        task_id = response.get("taskId")
-        if task_id is not None and (not isinstance(task_id, str) or not task_id.strip()):
-            raise SolverError("CapSolver returned an invalid taskId", provider=self.name)
-        # A ready token is returned even when it landed on the deadline: it has
-        # been paid for, and the caller's deadline exists to stop waiting, not
-        # to discard a result already in hand.
-        if response.get("status") == "ready":
-            return response, task_id, started
-        self._remaining(started, deadline,
-                        "<redacted>" if private and task_id is not None else task_id)
-        if task_id is None:
-            raise SolverError("CapSolver returned no taskId", provider=self.name)
-        safe_task_id = "<redacted>" if private else task_id
-        _LOG.debug("task_id=%s status=created elapsed=%.1fs",
-                   self._redact(safe_task_id), self._clock() - started)
-
-        delay = self.poll_interval
-        for _ in range(120):
-            self._pause(delay, started, deadline, safe_task_id)
-            remaining = self._remaining(started, deadline, safe_task_id)
-            try:
-                response = self._request(
-                    "/getTaskResult", {"taskId": task_id}, remaining, private=private,
-                )
-            except SolverUnavailableError:
-                self._remaining(started, deadline, safe_task_id)
-                delay = min(10.0, delay * 2)
-                continue
-            status = response.get("status")
-            if status not in ("idle", "processing", "ready"):
-                raise SolverError("CapSolver returned an invalid task status", provider=self.name)
-            _LOG.debug("task_id=%s status=%s elapsed=%.1fs",
-                       self._redact(safe_task_id), status, self._clock() - started)
-            if status == "ready":
-                return response, task_id, started
-            delay = self.poll_interval
-        raise SolverTimeoutError(
-            f"CapSolver task {self._redact(safe_task_id)} exhausted 120 result queries "
-            f"after {self._clock() - started:.1f}s", provider=self.name,
-        )
-
-    def balance(self) -> float:
-        response = self._request("/getBalance", {}, 30.0)
-        try:
-            balance = float(response["balance"])
-        except (KeyError, TypeError, ValueError):
-            balance = None
-        if balance is None or not math.isfinite(balance):
-            raise SolverError("CapSolver returned an invalid balance", provider=self.name) from None
-        return balance
+    def solve_turnstile(
+        self, website_url: str, sitekey: str, *, action: str | None = None,
+        cdata: str | None = None, timeout: float = 120.0,
+    ) -> str:
+        """A token for a standalone Turnstile widget (not a Cloudflare challenge page)."""
+        task: dict[str, Any] = {
+            "type": "AntiTurnstileTaskProxyLess",
+            "websiteURL": website_url, "websiteKey": sitekey,
+        }
+        metadata = {key: value for key, value in (("action", action), ("cdata", cdata)) if value}
+        if metadata:
+            task["metadata"] = metadata
+        response, _, _ = self._run_task(task, timeout)
+        solution = response.get("solution")
+        token = solution.get("token") if isinstance(solution, dict) else None
+        if not isinstance(token, str) or not token.strip():
+            raise SolverError("CapSolver ready result has no token", provider=self.name)
+        return token

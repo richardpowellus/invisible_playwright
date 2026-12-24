@@ -47,6 +47,23 @@ for the form it was solved for until it expires, so treat it like one.
 `CapSolver(...).balance()` returns the account balance in USD, which is a cheap way
 to check the key works before a run.
 
+## Cloudflare Turnstile
+
+`await solve_turnstile_async(page)` does the same for a standalone Turnstile
+widget: CapSolver's token goes into `cf-turnstile-response`, and a callback named
+in `data-callback` is called. `result.callback_called` is None when the page gave
+its callback to `turnstile.render()`, which nothing outside can reach. A full-page
+Cloudflare challenge is refused: its token is bound to values only that page sees.
+
+## Puzzles answered from a picture (2Captcha)
+
+Arkose/FunCaptcha and hCaptcha have no token service this package can use.
+`TwoCaptcha().locate_points(image, instruction)` sends a picture to
+[2Captcha](https://2captcha.com/api-docs/coordinates) (their model first, a person
+when it is unsure) and returns where to click, in the picture's own pixels. The
+caller clicks. The key comes from `TWOCAPTCHA_API_KEY`; a picture may be 1000
+pixels a side and 600 kB.
+
 ## Image-to-text CAPTCHAs
 
 For a distorted-text image, pass the image bytes to the blocking

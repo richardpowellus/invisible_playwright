@@ -13,6 +13,8 @@ import base64
 from ._capsolver import CapSolver
 from ._detect import detect_recaptcha, detect_recaptcha_async
 from ._page import solve_recaptcha, solve_recaptcha_async
+from ._turnstile import TurnstileResult, solve_turnstile_async
+from ._twocaptcha import TwoCaptcha
 from ._types import (
     ImageTextSolver,
     RecaptchaAmbiguousError,
@@ -52,11 +54,14 @@ __all__ = [
     "SolverTimeoutError",
     "SolverUnavailableError",
     "SolverUnsolvableError",
+    "TurnstileResult",
+    "TwoCaptcha",
     "detect_recaptcha",
     "detect_recaptcha_async",
     "solve_image_text",
     "solve_recaptcha",
     "solve_recaptcha_async",
+    "solve_turnstile_async",
 ]
 
 
