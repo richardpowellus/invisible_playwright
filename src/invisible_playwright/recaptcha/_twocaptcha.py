@@ -1,4 +1,6 @@
-"""2Captcha, a human-solving service: a person looks at a picture and clicks on it.
+"""2Captcha: a human looks at a picture and clicks on it.
+
+Always a human, confirmed by phone with the service on 2026-12-24.
 
 For the puzzles no token service covers from outside the page: Arkose's
 rotate-the-object, hCaptcha's image challenges, sliders. The answer is where to

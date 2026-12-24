@@ -59,9 +59,10 @@ Cloudflare challenge is refused: its token is bound to values only that page see
 
 Arkose/FunCaptcha and hCaptcha have no token service this package can use.
 `TwoCaptcha().locate_points(image, instruction)` sends a picture to
-[2Captcha](https://2captcha.com/api-docs/coordinates) (a human-solving service)
-and returns where to click, in the picture's own pixels. The
-caller clicks. The key comes from `TWOCAPTCHA_API_KEY`; a picture may be 1000
+[2Captcha](https://2captcha.com/api-docs/coordinates) and returns
+where to click, in the picture's own pixels. The caller clicks. Both services,
+CapSolver and 2Captcha, always use a human (confirmed by phone with each,
+2026-12-24). The key comes from `TWOCAPTCHA_API_KEY`; a picture may be 1000
 pixels a side and 600 kB.
 
 ## Image-to-text CAPTCHAs
