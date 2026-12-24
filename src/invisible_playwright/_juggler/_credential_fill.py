@@ -155,6 +155,28 @@ _EDITOR_SELECTION_JS = (
     "  return empty ? 'caret' : 'leaves'; }")
 
 
+#: The shadow root a pointer event at a point will land in, when that tree lies
+#: inside the element; null when the element itself is the scope. Every host on
+#: the way up must be the element or inside it, so a real miss still reads as
+#: one. Pure reads, in the utility world.
+_LANDING_SCOPE_JS = (
+    "(injected, el, x, y) => {"
+    "  let hit = el.ownerDocument.elementFromPoint(x, y);"
+    "  while (hit && hit.shadowRoot) {"
+    "    const inner = hit.shadowRoot.elementFromPoint(x, y);"
+    "    if (!inner || inner === hit) break;"
+    "    hit = inner;"
+    "  }"
+    "  if (!hit) return null;"
+    "  const scope = hit.getRootNode();"
+    "  if (scope === el.getRootNode() || scope.nodeType !== 11 || !scope.host)"
+    "    return null;"
+    "  for (let r = scope; r && r.nodeType === 11 && r.host; r = r.host.getRootNode())"
+    "    if (r.host === el || el.contains(r.host)) return scope;"
+    "  return null;"
+    "}")
+
+
 class CredentialActions(Actions):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -162,6 +184,35 @@ class CredentialActions(Actions):
         # (`_grapheme_keyboard`), so "🇿🇦" is one insert, not two.
         _type_graphemes(self.keyboard)
         self._typing_target = None
+
+    def _act_on_target(self, f, element, point, *, approach, commit, **kw):
+        """Name the shadow tree the event will land in, for the landing check.
+
+        ⛔ THE ENGINE JUDGES A LANDING WITH `node.contains(composedTarget)`, and
+        `contains` stops at a shadow boundary: a web component's own `<button>`
+        or icon read as a miss of the component. Every click and upload through
+        Partner Center's `he-button` raised ActionMissed ("mousedown landed on
+        path"). When the point is in a shadow tree inside the element, that
+        tree's root is what the press and the release name instead.
+
+        Fork-only until the engine's `PageAgent._landingOn` crosses shadow
+        boundaries itself.
+        """
+        def scoped():
+            if self._landing_target is None:  # `force`, or nothing to land
+                return commit()
+            x, y = self._hit_point(f, point)
+            scope = self.inj.call(f, _LANDING_SCOPE_JS, {"objectId": element},
+                                  float(x), float(y), by_value=False)
+            if not scope:
+                return commit()
+            self._landing_target = (f, scope)
+            try:
+                return commit()
+            finally:
+                self.inj.dispose(f, scope)
+        return super()._act_on_target(f, element, point, approach=approach,
+                                      commit=scoped, **kw)
 
     def _reach_field(self, f, element, deadline):
         # `fill` reaches its field and then types into it; remember which, so
